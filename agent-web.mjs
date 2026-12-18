@@ -5492,8 +5492,8 @@ function startMdns() {
       for (const ip of lanIPv4()) {
         try { sock.addMembership("224.0.0.251", ip.address); } catch { /* ignore */ }
       }
-      console.log("mDNS 地址: http://" + MDNS_NAME + ":" + PORT + " (需客户端支持 .local 解析)");
-      const announce = mdnsResponse(0, lanIPv4().length ? lanIPv4()[0].address : "127.0.0.1");
+      console.log("mDNS 地址: http://" + MDNS_NAMES[0] + ":" + PORT + " (需客户端支持 .local 解析)");
+      const announce = mdnsResponse(0, lanIPv4().length ? lanIPv4()[0].address : "127.0.0.1", MDNS_NAMES[0]);
       try { sock.send(announce, 0, announce.length, 5353, "224.0.0.251"); } catch { /* ignore */ }
     });
   } catch {
