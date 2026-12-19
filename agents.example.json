@@ -11,6 +11,10 @@
     "models": [
       { "id": "default", "label": "默认模型", "default": true }
     ],
+    "history": {
+      "paths": ["~/.my-agent/sessions"],
+      "format": "auto"
+    },
     "timeout_seconds": 600,
     "description": "示例：任意 CLI 智能体，复制为 ~/.agent-web-agents.json 后修改"
   }

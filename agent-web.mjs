@@ -763,7 +763,8 @@ const KNOWN_AGENT_SPECS = [
     id: "gemini",
     name: "Gemini CLI",
     command: "gemini",
-    args: ["-p", "{{prompt}}"],
+    args: ["--session-id", "{{session_id}}", "-p", "{{prompt}}"],
+    continueArgs: ["--resume", "{{session_id}}", "-p", "{{prompt}}"],
     promptVia: "arg",
     inputFormat: "text",
     kind: "cli",
@@ -850,6 +851,27 @@ function normalizeSpecEnv(raw) {
   return out;
 }
 
+function normalizeHistoryConfig(raw, formatRaw) {
+  if (!raw) return null;
+  let paths = [];
+  let format = typeof formatRaw === "string" ? formatRaw : "";
+  if (typeof raw === "string") {
+    paths = [raw];
+  } else if (Array.isArray(raw)) {
+    paths = raw.filter((x) => typeof x === "string");
+  } else if (raw && typeof raw === "object") {
+    const p = raw.paths ?? raw.path ?? raw.dir ?? raw.dirs ?? raw.directory;
+    if (Array.isArray(p)) paths = p.filter((x) => typeof x === "string");
+    else if (typeof p === "string") paths = [p];
+    if (!format) format = String(raw.format || raw.type || raw.kind || "");
+  }
+  paths = paths.map((x) => String(x || "").trim()).filter(Boolean);
+  if (!paths.length) return null;
+  const f = String(format || "auto").toLowerCase();
+  const norm = f === "gemini" || f === "gemini-jsonl" ? "gemini" : f === "claude" || f === "claude-jsonl" ? "claude" : "auto";
+  return { paths, format: norm };
+}
+
 function normalizeAgentSpec(raw, source) {
   if (!raw || typeof raw !== "object") return null;
   let id = String(raw.id || raw.name || "").trim();
@@ -926,16 +948,26 @@ function normalizeAgentSpec(raw, source) {
     disabled: !!raw.disabled || raw.enabled === false,
     probe: raw.probe !== false && raw.probe !== "false",
     probeVersion: raw.probe_version === true || raw.probeVersion === true,
+    history: normalizeHistoryConfig(
+      raw.history || raw.history_paths || raw.historyPaths || raw.history_dir || raw.historyDir,
+      raw.history_format || raw.historyFormat
+    ),
   };
 }
 
 const GENERIC_SPECS = new Map();
+// 动态历史提供者缓存（Gemini / Claude 及任意新接入 CLI 的原生会话读取器）。
+const dynamicHistoryProviders = new Map();
+const nativeHistoryCache = new Map();
+const NATIVE_HISTORY_TTL_MS = 1500;
 let genericSpecsSignature = "";
 let genericSpecsReady = false;
 let agentConfigStatSignature = "";
 const genericFeatureFlags = new Map();
 
 function reloadGenericSpecs() {
+  dynamicHistoryProviders.clear();
+  nativeHistoryCache.clear();
   const specs = new Map();
   for (const known of KNOWN_AGENT_SPECS) {
     specs.set(known.id, Object.assign({ continueArgs: [], env: [], modelArgs: [] }, known));
@@ -1073,7 +1105,13 @@ function archiveSafeName(s) {
   return String(s || "").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 160);
 }
 function archiveExternalSession(agentId, rt) {
-  if (!agentId || !rt || !rt.sessionId || !Array.isArray(rt.history) || !rt.history.length) return;
+  if (!agentId || !rt) return;
+  // 原生历史会话文件可能刚更新，清空短时缓存使列表立即可见。
+  nativeHistoryCache.clear();
+  const nativeId = typeof rt.sessionId === "string" && rt.sessionId ? rt.sessionId : "";
+  const localId = typeof rt.localSessionId === "string" && rt.localSessionId ? rt.localSessionId : "";
+  const id = nativeId || localId;
+  if (!id || !Array.isArray(rt.history) || !rt.history.length) return;
   let firstUser = "";
   for (const m of rt.history) {
     if (m && m.role === "user") {
@@ -1083,14 +1121,15 @@ function archiveExternalSession(agentId, rt) {
   }
   const rec = {
     agent: agentId,
-    id: rt.sessionId,
+    id,
+    synthetic: !nativeId,
     cwd: CWD,
     firstUser,
     updatedAt: Date.now(),
     messages: rt.history,
   };
   const dir = path.join(HISTORY_ARCHIVE_DIR, archiveSafeName(agentId));
-  const file = path.join(dir, archiveSafeName(rt.sessionId) + ".json");
+  const file = path.join(dir, archiveSafeName(id) + ".json");
   fsp
     .mkdir(dir, { recursive: true })
     .then(() => fsp.writeFile(file + ".tmp", JSON.stringify(rec)))
@@ -1139,6 +1178,7 @@ function applySavedRuntimeState(agentId) {
   const rt = agentRuntime[agentId];
   if (!rt) return;
   if (typeof s.sessionId === "string" && s.sessionId) rt.sessionId = s.sessionId;
+  if (typeof s.localSessionId === "string" && s.localSessionId) rt.localSessionId = s.localSessionId;
   if (Array.isArray(s.history)) rt.history = s.history;
 }
 function restoreExternalState() {
@@ -1151,6 +1191,7 @@ function persistExternalState() {
     archiveExternalSession(id, rt);
     externalAgents[id] = {
       sessionId: rt.sessionId || null,
+      localSessionId: rt.localSessionId || null,
       history: Array.isArray(rt.history) ? rt.history : [],
     };
   }
@@ -2975,7 +3016,12 @@ function startGenericAgentPrompt(agentId, rt, text, model, bin, spec) {
     (spec.continueArgs || []).length > 0 ||
     (spec.args || []).some((a) => String(a).includes("{{session_id}}"));
   const hadSession = !!rt.sessionId;
-  if (usesSession && !rt.sessionId) rt.sessionId = randomUUID();
+  if (usesSession && !rt.sessionId) {
+    rt.sessionId = randomUUID();
+    rt.localSessionId = null;
+  }
+  // 不支持会话续接的 CLI 也要有本地会话 ID，保证运行过的会话能进入历史列表。
+  if (!rt.sessionId && !rt.localSessionId) rt.localSessionId = "web-" + randomUUID();
   const useContinue = hadSession && (spec.adapter === "claude" || (spec.continueArgs || []).length > 0);
   const args = genericArgsFor(agentId, spec, rt, text, model, useContinue);
 
@@ -3688,7 +3734,16 @@ function piContentPlainText(content) {
     .filter(Boolean)
     .join("\n");
 }
+const piSummaryCache = new Map();
 async function readPiSessionSummary(file) {
+  let st;
+  try {
+    st = await fsp.stat(file);
+  } catch {
+    return null;
+  }
+  const hit = piSummaryCache.get(file);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.item;
   let raw;
   try {
     raw = await fsp.readFile(file, "utf8");
@@ -3735,21 +3790,13 @@ async function readPiSessionSummary(file) {
     const m = path.basename(file).match(/([0-9a-fA-F-]{8,})\.jsonl$/);
     meta.id = m ? m[1] : path.basename(file, ".jsonl");
   }
-  try {
-    meta.updatedAt = Math.max(meta.updatedAt, (await fsp.stat(file)).mtimeMs);
-  } catch {
-    /* ignore */
-  }
-  return { file, meta };
+  meta.updatedAt = Math.max(meta.updatedAt, st.mtimeMs);
+  const item = { file, meta };
+  piSummaryCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, item });
+  return item;
 }
 function piCwdMatches(cwd) {
-  if (!cwd) return false;
-  const targets = new Set([path.resolve(CWD), WORKSPACE, WORKSPACE_REAL].filter(Boolean).map((x) => path.resolve(x)));
-  try {
-    return targets.has(path.resolve(cwd));
-  } catch {
-    return false;
-  }
+  return pathMatchesWorkspace(cwd);
 }
 async function listPiHistorySessions() {
   const files = await listPiSessionFiles();
@@ -3908,7 +3955,9 @@ async function listOpenCodeHistorySessions() {
 }
 function rt_isCurrent(agentId, id) {
   const rt = agentRuntime[agentId];
-  return !!(rt && rt.sessionId && rt.sessionId === id);
+  if (!rt) return false;
+  if (rt.sessionId && rt.sessionId === id) return true;
+  return !!(rt.localSessionId && rt.localSessionId === id);
 }
 function normalizeOpenCodeHistoryMessage(msg) {
   if (!msg || !msg.type) return [];
@@ -4015,7 +4064,24 @@ function codexItemText(content) {
   if (!Array.isArray(content)) return "";
   return content.map((b) => (b && typeof b.text === "string" ? b.text : "")).filter(Boolean).join("\n");
 }
+const codexSummaryCache = new Map();
 async function readCodexSession(file, withMessages) {
+  if (!withMessages) {
+    let st;
+    try {
+      st = await fsp.stat(file);
+    } catch {
+      return null;
+    }
+    const hit = codexSummaryCache.get(file);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.item;
+    const item = await parseCodexSessionFile(file, false, st);
+    if (item) codexSummaryCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, item });
+    return item;
+  }
+  return parseCodexSessionFile(file, true, null);
+}
+async function parseCodexSessionFile(file, withMessages, st) {
   let raw;
   try {
     raw = await fsp.readFile(file, "utf8");
@@ -4101,7 +4167,7 @@ async function readCodexSession(file, withMessages) {
     meta.id = m ? m[1] : path.basename(file, ".jsonl");
   }
   try {
-    meta.updatedAt = Math.max(meta.updatedAt, (await fsp.stat(file)).mtimeMs);
+    meta.updatedAt = Math.max(meta.updatedAt, st ? st.mtimeMs : (await fsp.stat(file)).mtimeMs);
   } catch {
     /* ignore */
   }
@@ -4205,8 +4271,616 @@ async function switchCodexHistory(id) {
   pruneCodexContexts();
   persistExternalState();
 }
+/* ---------- 原生历史会话自动发现（Gemini / Claude 及任意新接入 CLI） ---------- */
+
+function pathIsDir(p) {
+  return fsp
+    .stat(p)
+    .then((st) => st.isDirectory())
+    .catch(() => false);
+}
+function pathKeyNorm(p) {
+  try {
+    let s = path.resolve(String(p));
+    if (process.platform === "win32" || /^[A-Za-z]:/.test(s)) s = s.toLowerCase();
+    return s.replace(/[\\/]+$/, "");
+  } catch {
+    return String(p || "");
+  }
+}
+function pathMatchesWorkspace(p) {
+  if (!p) return false;
+  const key = pathKeyNorm(p);
+  if (!key) return false;
+  for (const t of [CWD, WORKSPACE, WORKSPACE_REAL]) {
+    if (t && pathKeyNorm(t) === key) return true;
+  }
+  return false;
+}
+function nativeSessionView(agentId, rec) {
+  return {
+    agent: agentId || rec.agent,
+    id: rec.id,
+    title: rec.title || historyShortText(rec.firstUser, 60) || "未命名会话",
+    preview: rec.preview || historyShortText(rec.firstUser, 120),
+    updatedAt: rec.updatedAt || 0,
+    messageCount: rec.messageCount || (Array.isArray(rec.messages) ? rec.messages.length : 0),
+    current: rt_isCurrent(agentId || rec.agent, rec.id),
+  };
+}
+
+/* ----- Gemini CLI / Qwen Code 等 Gemini 格式会话（tmp/<project>/chats） ----- */
+
+function geminiRootsForAgent(agentId) {
+  const roots = [];
+  const envNames =
+    agentId === "qwen"
+      ? ["QWEN_HOME", "QWEN_DIR", "QWEN_CONFIG_DIR"]
+      : agentId === "gemini"
+        ? ["GEMINI_HOME", "GEMINI_DIR", "GEMINI_CONFIG_DIR"]
+        : [];
+  for (const name of envNames) {
+    const v = process.env[name];
+    if (v) roots.push(path.resolve(expandHomePath(v)));
+  }
+  roots.push(path.join(os.homedir(), "." + agentId));
+  return Array.from(new Set(roots));
+}
+function geminiProjectNameMatches(dirName) {
+  const base = path.basename(CWD).toLowerCase();
+  const n = String(dirName || "").toLowerCase();
+  return !!base && (n === base || n === base.replace(/[^a-z0-9_-]+/g, "-"));
+}
+function geminiContentText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((b) => {
+        if (!b) return "";
+        if (typeof b === "string") return b;
+        if (typeof b.text === "string") return b.text;
+        if (typeof b.content === "string") return b.content;
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (content && typeof content === "object" && typeof content.text === "string") return content.text;
+  return "";
+}
+function normalizeGeminiHistoryMessage(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  if (obj.type === "user") {
+    const text = geminiContentText(obj.content)
+      .replace(/<session_context>[\s\S]*?<\/session_context>/g, "")
+      .trim();
+    if (!text) return null;
+    return { role: "user", content: [{ type: "text", text }] };
+  }
+  if (obj.type === "gemini" || obj.type === "model" || obj.type === "assistant") {
+    const blocks = [];
+    if (Array.isArray(obj.thoughts) && obj.thoughts.length) {
+      const th = obj.thoughts
+        .map((x) => (x && (x.description || x.text || x.subject)) || "")
+        .filter(Boolean)
+        .join(" ")
+        .trim();
+      if (th) blocks.push({ type: "thinking", thinking: th });
+    }
+    const text = geminiContentText(obj.content);
+    if (text && text.trim()) blocks.push({ type: "text", text });
+    if (!blocks.length && Array.isArray(obj.toolCalls) && obj.toolCalls.length) {
+      const names = obj.toolCalls.map((x) => (x && (x.name || (x.function && x.function.name))) || "tool");
+      blocks.push({ type: "text", text: "[工具调用] " + names.join(", ") });
+    }
+    if (!blocks.length) return null;
+    return { role: "assistant", content: blocks };
+  }
+  return null;
+}
+async function readGeminiSessionFile(file, agentId) {
+  let raw;
+  try {
+    raw = await fsp.readFile(file, "utf8");
+  } catch {
+    return null;
+  }
+  const meta = { sessionId: "", kind: "", title: "", lastUpdated: "", directories: [] };
+  const objs = [];
+  if (/\.jsonl$/i.test(file)) {
+    for (const rawLine of raw.split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let o;
+      try {
+        o = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!o || typeof o !== "object") continue;
+      if (o.$set) {
+        if (o.$set.lastUpdated) meta.lastUpdated = o.$set.lastUpdated;
+        continue;
+      }
+      if (typeof o.sessionId === "string" && !o.type && !meta.sessionId) {
+        Object.assign(meta, o);
+        continue;
+      }
+      objs.push(o);
+    }
+  } else {
+    let j;
+    try {
+      j = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (Array.isArray(j)) objs.push(...j);
+    else if (j && typeof j === "object") {
+      Object.assign(meta, j);
+      delete meta.messages;
+      if (Array.isArray(j.messages)) objs.push(...j.messages);
+    }
+  }
+  if (meta.kind === "subagent") return null;
+  let id = String(meta.sessionId || "");
+  if (!id) {
+    const m = path.basename(file).match(/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/);
+    if (m) id = m[0];
+  }
+  if (!id) return null;
+  const messages = [];
+  let firstUser = "";
+  let lastTs = 0;
+  for (const obj of objs) {
+    if (obj && obj.timestamp) lastTs = Math.max(lastTs, historyTimeNumber(obj.timestamp));
+    const msg = normalizeGeminiHistoryMessage(obj);
+    if (!msg) continue;
+    if (!firstUser && msg.role === "user") firstUser = piContentPlainText(msg.content);
+    const prev = messages[messages.length - 1];
+    if (msg.role === "assistant" && prev && prev.role === "assistant") {
+      // 合并连续的 Gemini 流式记录（思考片段与最终回复）
+      for (const b of msg.content) {
+        if (b.type === "thinking") {
+          const pt = prev.content.find((x) => x.type === "thinking");
+          if (pt) pt.thinking += (pt.thinking ? " " : "") + b.thinking;
+          else prev.content.unshift(b);
+        } else prev.content.push(b);
+      }
+    } else {
+      messages.push(msg);
+    }
+  }
+  let mtime = 0;
+  try {
+    mtime = (await fsp.stat(file)).mtimeMs;
+  } catch {
+    /* ignore */
+  }
+  const title = (typeof meta.title === "string" && meta.title.trim()) || historyShortText(firstUser, 60) || "未命名会话";
+  return {
+    agent: agentId || "gemini",
+    id,
+    cwd: "",
+    directories: Array.isArray(meta.directories) ? meta.directories : [],
+    title,
+    preview: historyShortText(firstUser, 120),
+    updatedAt: Math.max(historyTimeNumber(meta.lastUpdated), lastTs, mtime),
+    messageCount: messages.length,
+    messages,
+  };
+}
+async function collectGeminiSessions(agentId, extraRoots) {
+  const roots = new Set(geminiRootsForAgent(agentId));
+  for (const r of extraRoots || []) if (r) roots.add(path.resolve(expandHomePath(r)));
+  const out = [];
+  const seen = new Set();
+  const push = (rec, cwd) => {
+    if (!rec || !rec.id || !rec.messages.length) return;
+    const cwds = [cwd, rec.cwd, ...(rec.directories || [])].filter(Boolean);
+    if (cwds.length && !cwds.some(pathMatchesWorkspace)) return;
+    if (seen.has(rec.id)) return;
+    seen.add(rec.id);
+    if (!rec.cwd && cwd) rec.cwd = cwd;
+    out.push(rec);
+  };
+  for (const root of roots) {
+    let tmpDirs = [];
+    try {
+      tmpDirs = await fsp.readdir(path.join(root, "tmp"), { withFileTypes: true });
+    } catch {
+      tmpDirs = [];
+    }
+    for (const d of tmpDirs) {
+      if (!d.isDirectory()) continue;
+      const projDir = path.join(root, "tmp", d.name);
+      let projCwd = "";
+      try {
+        projCwd = (await fsp.readFile(path.join(projDir, ".project_root"), "utf8")).trim();
+      } catch {
+        /* ignore */
+      }
+      if (!projCwd) {
+        if (!geminiProjectNameMatches(d.name)) continue;
+        projCwd = CWD;
+      } else if (!pathMatchesWorkspace(projCwd)) continue;
+      let entries = [];
+      try {
+        entries = await fsp.readdir(path.join(projDir, "chats"), { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (!e.isFile() || !/\.(jsonl|json)$/i.test(e.name)) continue;
+        push(await readGeminiSessionFile(path.join(projDir, "chats", e.name), agentId), projCwd);
+      }
+    }
+    // 也支持直接把项目目录（含 chats）或 chats 目录本身作为 history 路径。
+    const chatsDir = path.basename(root).toLowerCase() === "chats" ? root : path.join(root, "chats");
+    if (await pathIsDir(chatsDir)) {
+      let entries = [];
+      try {
+        entries = await fsp.readdir(chatsDir, { withFileTypes: true });
+      } catch {
+        entries = [];
+      }
+      for (const e of entries) {
+        if (!e.isFile() || !/\.(jsonl|json)$/i.test(e.name)) continue;
+        push(await readGeminiSessionFile(path.join(chatsDir, e.name), agentId), "");
+      }
+    }
+  }
+  return out;
+}
+
+/* ----- Claude Code 等 Claude 格式会话（projects/<encoded-cwd>/*.jsonl） ----- */
+
+function claudeRootsForAgent(agentId) {
+  const roots = [];
+  if (agentId === "claude") {
+    for (const name of ["CLAUDE_CONFIG_DIR", "CLAUDE_HOME"]) {
+      if (process.env[name]) roots.push(path.resolve(expandHomePath(process.env[name])));
+    }
+    roots.push(path.join(os.homedir(), ".claude"));
+  } else {
+    roots.push(path.join(os.homedir(), "." + agentId));
+  }
+  return Array.from(new Set(roots));
+}
+function claudeProjectDirName(cwd) {
+  try {
+    return path.resolve(cwd).replace(/[:\\/]/g, "-");
+  } catch {
+    return String(cwd || "").replace(/[:\\/]/g, "-");
+  }
+}
+function claudeUserText(content) {
+  let text = "";
+  if (typeof content === "string") text = content;
+  else if (Array.isArray(content)) {
+    text = content
+      .filter((b) => b && b.type === "text")
+      .map((b) => b.text || "")
+      .join("\n");
+  }
+  text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "").trim();
+  if (!text) return "";
+  if (/^<local-command-stdout>[\s\S]*<\/local-command-stdout>$/.test(text)) return "";
+  if (/^<command-name>/.test(text)) return "";
+  return text;
+}
+function claudeAssistantBlocks(content) {
+  const blocks = [];
+  if (typeof content === "string") {
+    if (content.trim()) blocks.push({ type: "text", text: content });
+    return blocks;
+  }
+  if (!Array.isArray(content)) return blocks;
+  for (const b of content) {
+    if (!b || typeof b !== "object") continue;
+    if (b.type === "text" && (b.text || "").trim()) blocks.push({ type: "text", text: b.text });
+    else if (b.type === "thinking" && (b.thinking || b.text || "").trim()) {
+      blocks.push({ type: "thinking", thinking: b.thinking || b.text });
+    }
+  }
+  return blocks;
+}
+async function readClaudeSessionFile(file, agentId) {
+  let raw;
+  try {
+    raw = await fsp.readFile(file, "utf8");
+  } catch {
+    return null;
+  }
+  let sessionId = "";
+  let cwd = "";
+  let lastTs = 0;
+  const messages = [];
+  let curAssistant = null;
+  const flushAssistant = () => {
+    if (curAssistant && curAssistant.content.length) messages.push(curAssistant);
+    curAssistant = null;
+  };
+  for (const rawLine of raw.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!obj || typeof obj !== "object") continue;
+    if (obj.sessionId && !sessionId) sessionId = String(obj.sessionId);
+    if (obj.cwd && !cwd) cwd = String(obj.cwd);
+    if (obj.timestamp) lastTs = Math.max(lastTs, historyTimeNumber(obj.timestamp));
+    if (obj.isSidechain === true) continue;
+    if (obj.type === "user") {
+      const text = claudeUserText(obj.message && obj.message.content != null ? obj.message.content : obj.content);
+      if (!text) continue;
+      flushAssistant();
+      messages.push({ role: "user", content: [{ type: "text", text }] });
+    } else if (obj.type === "assistant") {
+      const msg = obj.message || {};
+      const blocks = claudeAssistantBlocks(msg.content != null ? msg.content : obj.content);
+      if (!blocks.length) continue;
+      if (!curAssistant) curAssistant = { role: "assistant", content: [] };
+      curAssistant.content.push(...blocks);
+      if (msg.stop_reason) curAssistant.stopReason = msg.stop_reason;
+    }
+  }
+  flushAssistant();
+  if (!sessionId) sessionId = path.basename(file, path.extname(file));
+  if (!messages.length) return null;
+  let firstUser = "";
+  for (const m of messages) {
+    if (m.role === "user") {
+      firstUser = piContentPlainText(m.content);
+      if (firstUser) break;
+    }
+  }
+  let mtime = 0;
+  try {
+    mtime = (await fsp.stat(file)).mtimeMs;
+  } catch {
+    /* ignore */
+  }
+  return {
+    agent: agentId || "claude",
+    id: sessionId,
+    cwd,
+    title: historyShortText(firstUser, 60) || "未命名会话",
+    preview: historyShortText(firstUser, 120),
+    updatedAt: Math.max(lastTs, mtime),
+    messageCount: messages.length,
+    messages,
+  };
+}
+async function pathHasJsonl(dir) {
+  try {
+    return (await fsp.readdir(dir)).some((n) => n.toLowerCase().endsWith(".jsonl"));
+  } catch {
+    return false;
+  }
+}
+async function dirHasJsonlSubdir(dir) {
+  try {
+    for (const e of await fsp.readdir(dir, { withFileTypes: true })) {
+      if (e.isDirectory() && (await pathHasJsonl(path.join(dir, e.name)))) return true;
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
+}
+async function claudeDirMatchesWorkspace(dir) {
+  let files = [];
+  try {
+    files = (await fsp.readdir(dir)).filter((n) => n.toLowerCase().endsWith(".jsonl")).slice(0, 3);
+  } catch {
+    return false;
+  }
+  for (const f of files) {
+    let fh = null;
+    try {
+      fh = await fsp.open(path.join(dir, f), "r");
+      const buf = Buffer.alloc(16384);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+      const sample = buf.subarray(0, bytesRead).toString("utf8");
+      const m = sample.match(/"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+      if (m) {
+        let cwd;
+        try {
+          cwd = JSON.parse('"' + m[1] + '"');
+        } catch {
+          cwd = m[1];
+        }
+        return pathMatchesWorkspace(cwd);
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      if (fh) await fh.close().catch(() => {});
+    }
+  }
+  return false;
+}
+async function addClaudeProjectDirs(projectsDir, dirs) {
+  let entries = [];
+  try {
+    entries = await fsp.readdir(projectsDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const names = new Set();
+  for (const w of [CWD, WORKSPACE, WORKSPACE_REAL]) {
+    if (!w) continue;
+    const n = claudeProjectDirName(w);
+    names.add(n);
+    names.add(n.toLowerCase());
+    names.add(n.toUpperCase());
+  }
+  let matched = false;
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    if (names.has(e.name)) {
+      dirs.add(path.join(projectsDir, e.name));
+      matched = true;
+    }
+  }
+  if (matched) return;
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const p = path.join(projectsDir, e.name);
+    if (await claudeDirMatchesWorkspace(p)) dirs.add(p);
+  }
+}
+async function claudeCandidateProjectDirs(roots) {
+  const dirs = new Set();
+  for (const root of roots) {
+    if (!root) continue;
+    const projects = path.join(root, "projects");
+    if (await pathIsDir(projects)) {
+      await addClaudeProjectDirs(projects, dirs);
+      continue;
+    }
+    if (await pathHasJsonl(root)) {
+      dirs.add(root);
+      continue;
+    }
+    if (await dirHasJsonlSubdir(root)) await addClaudeProjectDirs(root, dirs);
+  }
+  return Array.from(dirs);
+}
+async function collectClaudeSessions(agentId, extraRoots) {
+  const roots = new Set(claudeRootsForAgent(agentId));
+  for (const r of extraRoots || []) if (r) roots.add(path.resolve(expandHomePath(r)));
+  const dirs = await claudeCandidateProjectDirs(Array.from(roots));
+  const out = [];
+  const seen = new Set();
+  for (const dir of dirs) {
+    let files = [];
+    try {
+      files = (await fsp.readdir(dir)).filter((n) => n.toLowerCase().endsWith(".jsonl"));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      const rec = await readClaudeSessionFile(path.join(dir, f), agentId);
+      if (!rec || !rec.messages.length) continue;
+      if (rec.cwd && !pathMatchesWorkspace(rec.cwd)) continue;
+      if (seen.has(rec.id)) continue;
+      seen.add(rec.id);
+      out.push(rec);
+    }
+  }
+  return out;
+}
+
+/* ----- 动态历史提供者：自动覆盖所有通用 CLI 智能体 ----- */
+
+function genericHistoryRootsFor(agentId) {
+  const spec = GENERIC_SPECS.get(agentId);
+  const roots = [];
+  const push = (p) => {
+    if (typeof p !== "string" || !p.trim()) return;
+    roots.push(path.resolve(expandHomePath(p.trim())));
+  };
+  if (spec && spec.history && Array.isArray(spec.history.paths)) {
+    for (const p of spec.history.paths) push(p);
+  }
+  const names = new Set([agentId]);
+  if (spec && spec.command) {
+    const base = path.basename(String(spec.command)).replace(/\.(exe|cmd|bat|ps1)$/i, "");
+    if (base) names.add(base);
+  }
+  for (const n of names) {
+    if (!n || /[\\/]/.test(n) || n === "." || n === "..") continue;
+    push(path.join(os.homedir(), "." + n));
+    push(path.join(os.homedir(), ".config", n));
+  }
+  return roots;
+}
+async function collectGenericNativeSessions(agentId) {
+  const now = Date.now();
+  const cached = nativeHistoryCache.get(agentId);
+  if (cached && now - cached.at < NATIVE_HISTORY_TTL_MS) return cached.recs;
+  const spec = GENERIC_SPECS.get(agentId);
+  const roots = new Set(genericHistoryRootsFor(agentId));
+  if (agentId === "claude") for (const r of claudeRootsForAgent("claude")) roots.add(r);
+  for (const r of geminiRootsForAgent(agentId)) roots.add(r);
+  const explicitFmt = (spec && spec.history && spec.history.format) || "auto";
+  const out = [];
+  const seen = new Set();
+  const merge = (list) => {
+    for (const rec of list || []) {
+      if (!rec || !rec.id || !rec.messages || !rec.messages.length) continue;
+      if (rec.cwd && !pathMatchesWorkspace(rec.cwd)) continue;
+      if (seen.has(rec.id)) continue;
+      seen.add(rec.id);
+      rec.agent = agentId;
+      out.push(rec);
+    }
+  };
+  for (const root of roots) {
+    let kind = explicitFmt === "gemini" ? "gemini" : explicitFmt === "claude" ? "claude" : "auto";
+    if (kind === "auto") {
+      if (await pathIsDir(path.join(root, "tmp"))) kind = "gemini";
+      else if (await pathIsDir(path.join(root, "projects"))) kind = "claude";
+      else if (await pathIsDir(path.join(root, "chats")) || path.basename(root).toLowerCase() === "chats") kind = "gemini";
+      else if (await pathHasJsonl(root)) kind = "claude";
+      else if (await dirHasJsonlSubdir(root)) kind = "auto-jsonl-dirs";
+      else continue;
+    }
+    if (kind === "gemini" || explicitFmt === "gemini") {
+      merge(await collectGeminiSessions(agentId, [root]));
+    } else if (kind === "claude" || kind === "auto-jsonl-dirs" || explicitFmt === "claude") {
+      merge(await collectClaudeSessions(agentId, [root]));
+    }
+  }
+  nativeHistoryCache.set(agentId, { at: Date.now(), recs: out });
+  return out;
+}
+async function switchToGenericNativeSession(agentId, rec) {
+  if (!ensureGenericRuntime(agentId)) throw httpError(400, "不支持的智能体：" + agentId);
+  if (selectedAgent !== agentId) await setAgentSelection(agentId, null, { allowRunning: true });
+  const cur = agentRuntime[agentId];
+  if (cur && (cur.proc || cur.run)) detachRuntime(agentId, cur);
+  const fresh = makeGenericContext(agentId, rec.id, rec.messages || []);
+  fresh.sessionId = rec.id;
+  fresh.localSessionId = null;
+  agentRuntime[agentId] = fresh;
+  persistExternalState();
+}
+function getDynamicHistoryProvider(agentId) {
+  if (!agentId) return null;
+  if (dynamicHistoryProviders.has(agentId)) return dynamicHistoryProviders.get(agentId);
+  if (!GENERIC_SPECS.has(agentId)) return null;
+  const provider = {
+    dynamic: true,
+    async list() {
+      const recs = await collectGenericNativeSessions(agentId);
+      return recs.map((rec) => nativeSessionView(agentId, rec));
+    },
+    async get(id) {
+      const recs = await collectGenericNativeSessions(agentId);
+      const rec = recs.find((r) => r.id === id);
+      return rec ? Object.assign(nativeSessionView(agentId, rec), { messages: rec.messages || [] }) : null;
+    },
+    async switchTo(id) {
+      const recs = await collectGenericNativeSessions(agentId);
+      const rec = recs.find((r) => r.id === id);
+      if (!rec) return null;
+      await switchToGenericNativeSession(agentId, rec);
+      return { ok: true, agent: agentId, id, currentAgent: selectedAgent };
+    },
+  };
+  dynamicHistoryProviders.set(agentId, provider);
+  return provider;
+}
+
 // 历史会话提供者注册表：接入新智能体时在这里登记 list/get/switchTo 即可。
-// 没有登记专门读取器的智能体，会自动使用 agent-web 的通用会话存档。
+// 没有登记专门读取器的智能体，会自动使用原生格式自动发现或 agent-web 的通用会话存档。
 const HISTORY_PROVIDERS = {
   pi: { list: listPiHistorySessions, get: getPiHistorySession, switchTo: switchPiHistory },
   opencode: { list: listOpenCodeHistorySessions, get: getOpenCodeHistorySession, switchTo: switchOpenCodeHistory },
@@ -4216,6 +4890,7 @@ function archivedSessionView(rec) {
   return {
     agent: rec.agent,
     id: rec.id,
+    synthetic: !!rec.synthetic,
     title: rec.title || historyShortText(rec.firstUser, 60) || "未命名会话",
     preview: historyShortText(rec.firstUser, 120),
     updatedAt: rec.updatedAt || 0,
@@ -4225,14 +4900,25 @@ function archivedSessionView(rec) {
 }
 async function listHistorySessions() {
   const warnings = [];
-  const ids = Object.keys(HISTORY_PROVIDERS);
+  const ids = Array.from(new Set([...Object.keys(HISTORY_PROVIDERS), ...GENERIC_SPECS.keys()]));
   const results = await Promise.all(
-    ids.map((id) =>
-      HISTORY_PROVIDERS[id].list().catch((err) => {
-        warnings.push(agentDisplayName(id) + " 会话列表：" + ((err && err.message) || err));
-        return [];
-      })
-    )
+    ids.map((id) => {
+      const p = HISTORY_PROVIDERS[id] || getDynamicHistoryProvider(id);
+      if (!p) return [];
+      const t0 = Date.now();
+      return p.list().then(
+        (list) => {
+          if (process.env.AGENT_WEB_DEBUG_HISTORY === "1") {
+            console.error("[history] " + id + " " + (Date.now() - t0) + "ms " + ((list && list.length) || 0));
+          }
+          return list;
+        },
+        (err) => {
+          warnings.push(agentDisplayName(id) + " 会话列表：" + ((err && err.message) || err));
+          return [];
+        }
+      );
+    })
   );
   const sessions = [];
   const seen = new Set();
@@ -4268,16 +4954,27 @@ async function getArchivedSession(agentId, id) {
 }
 async function getHistorySession(agentId, id) {
   if (!agentId) agentId = /^ses_/.test(id) ? "opencode" : "pi";
-  const p = HISTORY_PROVIDERS[agentId];
+  const p = HISTORY_PROVIDERS[agentId] || getDynamicHistoryProvider(agentId);
   if (p) {
-    const s = await p.get(id);
-    if (s) return s;
+    try {
+      const s = await p.get(id);
+      if (s) return s;
+    } catch {
+      /* 回退到通用存档 */
+    }
   }
   return getArchivedSession(agentId, id);
 }
 
 async function switchHistorySession(agentId, id) {
   if (!id) throw httpError(400, "缺少会话 ID");
+  if (!HISTORY_PROVIDERS[agentId]) {
+    const dyn = getDynamicHistoryProvider(agentId);
+    if (dyn) {
+      const res = await dyn.switchTo(id);
+      if (res) return res;
+    }
+  }
   const p = HISTORY_PROVIDERS[agentId];
   if (p) {
     let nativeOk = true;
@@ -4293,17 +4990,21 @@ async function switchHistorySession(agentId, id) {
   const session = await getArchivedSession(agentId, id);
   if (!session) throw httpError(404, "未找到该会话");
   if (selectedAgent !== agentId) await setAgentSelection(agentId, null, { allowRunning: true });
+  const messages = session.messages || [];
+  const fresh =
+    agentId === "opencode" ? makeOpenCodeContext(id, messages)
+    : agentId === "codex" ? makeCodexContext(id, messages)
+    : makeGenericContext(agentId, session.synthetic ? null : id, messages);
+  if (agentId !== "opencode" && agentId !== "codex" && session.synthetic) fresh.localSessionId = id;
   if (rt.proc || rt.run) {
     // 旧会话在后台继续运行，当前视图切到目标会话。
     detachRuntime(agentId, rt);
-    const messages = session.messages || [];
-    agentRuntime[agentId] =
-      agentId === "opencode" ? makeOpenCodeContext(id, messages)
-      : agentId === "codex" ? makeCodexContext(id, messages)
-      : makeGenericContext(agentId, id, messages);
+    agentRuntime[agentId] = fresh;
+  } else if (agentId === "opencode" || agentId === "codex" || session.synthetic) {
+    agentRuntime[agentId] = fresh;
   } else {
     rt.sessionId = id;
-    rt.history = session.messages || [];
+    rt.history = messages;
   }
   persistExternalState();
   return { ok: true, agent: agentId, id, currentAgent: selectedAgent };
@@ -6424,6 +7125,11 @@ function histAgentName(id) {
   if (id === "pi") return "Pi";
   if (id === "opencode") return "OpenCode";
   if (id === "codex") return "Codex";
+  if (id === "claude") return "Claude Code";
+  if (id === "gemini") return "Gemini CLI";
+  if (id === "qwen") return "Qwen Code";
+  if (id === "aider") return "Aider";
+  if (id === "cursor-agent") return "Cursor Agent";
   var a = typeof findAgent === "function" ? findAgent(id) : null;
   return (a && a.name) || id || "其他";
 }

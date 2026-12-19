@@ -13,7 +13,7 @@
 - **真正的流式输出**：文本、思考过程、工具调用都实时推送，所有支持的智能体均为逐字流式；接入约定见[接入新智能体](#接入新智能体)。
 - **历史会话**：可查看所有已接入智能体的历史会话列表，点击标题即可切换并继续对话；运行中也可切换，原会话在后台继续运行，多个会话可同时运行。
 - **多会话并行**：正在运行的会话可以随时切换智能体、切换历史会话或新建会话，原会话转入后台继续执行；同一智能体可同时跑多个会话，完成后统一出现在历史列表。
-- **所有接入的智能体都进历史列表**：Pi / Codex / OpenCode 有各自的会话读取器；以后新接入的智能体自动使用通用会话存档，无需额外适配。
+- **所有接入的智能体都进历史列表**：Pi / Codex / OpenCode / Claude Code / Gemini CLI 均有原生会话读取器；任意新接入 CLI 的原生历史（Gemini / Claude 目录结构）会被自动发现，同时每次经由 agent-web 运行的会话都会写入通用的存档作为兜底（即使 CLI 不返回会话 ID），无需额外适配。
 - **交互式 UI 请求**：支持扩展发起的 `confirm`、`select`、`input`、`editor` 和 `notify`。
 - **AI 回复富文本渲染**：对话过程中（流式阶段与最终消息）自动渲染 Markdown、LaTeX 公式、图片、音频和视频；流式刷新时复用已有媒体播放器节点，避免播放中断。
 - **Markdown 与公式**：支持标题、段落、强调、删除线、引用、列表、任务列表、表格、链接、行内代码、代码块（带复制按钮）以及 `$...$`、`$$...$$`、`\(...\)`、`\[...\]` 数学公式；内置 Temml（MIT）将 LaTeX 离线转换为 MathML，不依赖 CDN。
@@ -97,6 +97,7 @@ AGENT_WEB_TOKEN=your-secret PORT=8099 HOST=0.0.0.0 node agent-web.mjs
 | `AGENT_WEB_AGENTS` / `PI_WEB_AGENTS` | 空 | 内联自定义智能体配置（JSON 数组或 `{"agents":[...]}`），优先级高于配置文件 |
 | `AGENT_WEB_AGENTS_FILE` / `PI_WEB_AGENTS_FILE` | 空 | 额外的自定义智能体配置文件路径；默认还会读取 `~/.agent-web-agents.json`、工作区 `.agent-web-agents.json` 和脚本目录 `agents.json` |
 | `AGENT_WEB_DEBUG_AGENTS` / `PI_WEB_DEBUG_AGENTS` | 关闭 | 设为 `1` 时在服务端日志输出各智能体探测耗时与可执行文件路径 |
+| `AGENT_WEB_DEBUG_HISTORY` / `PI_WEB_DEBUG_HISTORY` | 关闭 | 设为 `1` 时在服务端日志输出各智能体历史会话扫描耗时与数量 |
 | `AGENT_WEB_ARGS` / `PI_WEB_ARGS` | 空 | 追加给 Pi RPC 启动命令的参数，空格分隔 |
 | `AGENT_WEB_MDNS` / `PI_WEB_MDNS` | 开启 | 设为 `0` 关闭 mDNS；仅 `HOST=0.0.0.0` 或 `::` 时启用 |
 | `PI_BIN` | `pi` | Pi CLI 可执行文件 |
@@ -104,6 +105,9 @@ AGENT_WEB_TOKEN=your-secret PORT=8099 HOST=0.0.0.0 node agent-web.mjs
 | `PI_CODING_AGENT_DIR` | `~/.pi/agent` | Pi 模型配置文件目录 |
 | `CODEX_HOME` | `~/.codex` | Codex 配置目录，用于读取 `.env` 和 `config.toml`，以及会话目录 |
 | `OPENCODE_CONFIG` | `~/.config/opencode/opencode.json` | OpenCode 配置文件 |
+| `GEMINI_HOME` / `GEMINI_DIR` / `GEMINI_CONFIG_DIR` | `~/.gemini` | Gemini CLI 配置目录，其下的 `tmp/<项目>/chats/` 自动作为历史会话来源；设置后优先读取该目录 |
+| `CLAUDE_CONFIG_DIR` / `CLAUDE_HOME` | `~/.claude` | Claude Code 配置目录，其下的 `projects/<编码后的项目路径>/*.jsonl` 自动作为历史会话来源；设置后优先读取该目录 |
+| `QWEN_HOME` / `QWEN_DIR` / `QWEN_CONFIG_DIR` | `~/.qwen` | Qwen Code 配置目录（Gemini 格式），设置后优先读取该目录 |
 
 ## 使用说明
 
@@ -152,7 +156,9 @@ AI 回复、历史消息和 Markdown 文件预览共用同一套富文本渲染�
 点击顶部连接状态圆点左侧的 **历史** 按钮：
 
 - 列表按最近更新时间倒序显示所有已接入智能体的历史会话，包含标题、预览、消息数和时间。
-- 点击标题切换到该会话并继续对话；切换不会打断正在运行的其他会话，原会话在后台继续运行。
+- **自动发现原生历史**：Gemini CLI（`~/.gemini/tmp/<项目>/chats/*.jsonl|.json`）、Claude Code（`~/.claude/projects/<编码项目路径>/*.jsonl`）的历史会话无需先经由本网页运行，打开列表即可看到；Qwen Code（`~/.qwen/tmp/...`）等相同格式的 CLI 同样自动识别。
+- **任意新接入智能体**：每条经由 agent-web 运行的会话都会自动写入通用存档（CLI 不返回会话 ID 时自动生成本地 `web-...` 会话 ID），因此新智能体的会话也会出现在列表；原生 Gemini / Claude 格式目录或自定义 `history` 路径会被自动发现。
+- 点击标题切换到该会话并继续对话（Gemini 使用 `--resume <会话ID>`、Claude Code 使用 `--resume <会话ID>`）；切换不会打断正在运行的其他会话，原会话在后台继续运行。
 - 运行中也可以直接切换；切回仍在运行的会话时，会立即显示当前生成内容。
 
 ### 文件管理
@@ -239,6 +245,7 @@ AI 回复、历史消息和 Markdown 文件预览共用同一套富文本渲染�
     "continue_args": ["--resume", "{{session_id}}", "{{prompt}}"],
     "env": ["MY_AGENT_MODE=fast"],
     "models": [{ "id": "default", "label": "默认模型", "default": true }],
+    "history": { "paths": ["~/.my-agent/sessions"], "format": "auto" },
     "timeout_seconds": 600
   }
 ]
@@ -257,8 +264,18 @@ AI 回复、历史消息和 Markdown 文件预览共用同一套富文本渲染�
 | `timeout_seconds` | 单次执行超时秒数，默认 `600`，最大 `3600` |
 | `disabled` | 设为 `true` 可隐藏内置自动发现项或禁用一个配置项 |
 | `probe_version` | 设为 `true` 时探测阶段额外执行 `--version` 并展示版本号 |
+| `history` | 可选原生日志位置：`{ "paths": ["~/.my-agent/sessions"], "format": "auto" }`；`format` 可为 `auto` / `gemini` / `claude`，`paths` 可以是 CLI 根目录、`projects` 目录、`chats` 目录或单个项目目录 |
 
 内置自动发现目录包括 `claude`、`gemini`、`aider`、`qwen`、`cursor-agent`（以及原生适配器 `pi` / `codex` / `opencode`）。同名自定义配置会覆盖内置项。NDJSON 解析兼容 Claude Code `stream_event` / `assistant` / `result`、Gemini CLI、Codex `item.completed`、OpenAI 兼容 `choices[].delta` 以及常见 `delta` / `text` 事件。
+
+Gemini CLI 运行参数已带 `--session-id {{session_id}}`（首次）与 `--resume {{session_id}}`（续接），因此网页里新建/继续的 Gemini 会话会直接写入 Gemini 自己的会话目录。
+
+### 历史会话的自动接入规则
+
+1. **内置专用读取器**：Pi、Codex、OpenCode、Gemini CLI、Claude Code 直接从各自的原生会话存储读取（按当前工作区过滤），并支持切换续聊。
+2. **任意新智能体的原生历史**：对所有通用 CLI 智能体，自动探测以下位置并按内容格式识别：`~/.<id>`、`~/.<命令名>`、`~/.config/<id>`、`~/.config/<命令名>`，以及配置中的 `history.paths`；识别 Gemini 风格（含 `tmp/*/chats` 或 `chats/*.jsonl`）与 Claude 风格（含 `projects/*/*.jsonl`）目录。
+3. **通用会话存档兜底**：所有经由 agent-web 运行的会话都会写入 `~/.agent-web-history/<agent>/<id>.json`；CLI 未返回会话 ID 的文本型 CLI 会获得 `web-<uuid>` 本地会话 ID，同样可列入历史、查看消息并切换。
+4. **去重**：同一智能体同一会话 ID 同时存在于原生历史与存档时，优先展示原生记录。
 
 公式与媒体渲染细节见 [富媒体渲染与文件预览](docs/富媒体渲染与文件预览.md)。
 
@@ -271,7 +288,7 @@ AI 回复、历史消息和 Markdown 文件预览共用同一套富文本渲染�
 1. **定义**：在 `AGENT_DEFS` 登记原生智能体；通用 CLI 使用 `KNOWN_AGENT_SPECS` 或自定义配置。模型探测在 `detectAgents()` 中统一处理。
 2. **流式运行**：使用对方的增量接口，收到增量后立即调用 `rt.appendText(delta)` / `rt.appendThinking(delta)`，工具调用使用 `tool_execution_start` / `tool_execution_end` 实时推送。
 3. **结束收尾**：结束时调用 `finalizeExternalRun()`（或 `finishExternalRun()`），会自动保存历史并写入通用会话存档。
-4. **历史会话**（可选）：如果对方有自己的会话存储，在 `HISTORY_PROVIDERS` 中登记 `list` / `get` / `switchTo`；没有登记时自动使用通用会话存档。
+4. **历史会话**（可选）：如果对方有自己的会话存储，在 `HISTORY_PROVIDERS` 中登记 `list` / `get` / `switchTo`；也可以不写代码：在配置中声明 `history` 路径，或依赖自动目录探测与通用会话存档。
 
 `AGENT_DEFS` 上方有同样的接入约定注释，便于对照。
 
@@ -308,7 +325,12 @@ done
 - Windows 下 `.cmd` / `.bat` 包装器解析与进程树终止；
 - Claude Code 流式思考/文本解析、结果去重与 `--resume` 多轮续接；
 - Codex app-server 增量流式输出、中止、同会话续接；
-- 所有智能体（Pi / Codex / OpenCode / Claude Code / 自定义 CLI）的历史会话列表、读取和切换；
+- 所有智能体（Pi / Codex / OpenCode / Claude Code / Gemini CLI / 自定义 CLI）的历史会话列表、读取和切换；
+- Gemini CLI 原生历史自动发现（`~/.gemini/tmp/<项目>/chats` 的 JSONL / 旧版 JSON，过滤其他工作区与 subagent）；Gemini 新会话自动带 `--session-id`、续聊自动带 `--resume`；
+- Claude Code 原生历史自动发现（`~/.claude/projects/<编码路径>/*.jsonl`，按文件内 `cwd` 过滤侧链）、Gemini/Claude 原生会话切换后 `get_state` 与 `current` 标记一致；
+- 无会话 ID 的通用文本 CLI 自动生成 `web-<uuid>` 本地会话 ID 并进入历史列表，切换后仍可按当前会话继续；
+- 自定义配置 `history: {paths, format}` 指向 Gemini 目录时自动读取历史；
+- 历史列表二次加载缓存（Pi / Codex 摘要按 mtime+size 缓存、原生历史 1.5s TTL），首次扫描后响应从 ~2.5s 降至 ~0.15s；
 - 响应式布局在 320 / 360 / 768 / 1440 宽度下无横向溢出，手机端文件抽屉打开/关闭与桌面/移动切换正常。
 - AI 流式回复与最终消息中的 Markdown、行内/块级公式、图片、音频、视频、表格和代码块渲染；
 - Markdown 文件预览、相对路径媒体解析、图片/音频/视频文件直接预览；
