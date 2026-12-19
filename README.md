@@ -1,6 +1,6 @@
 # agent-web
 
-**单文件、零第三方依赖的多智能体网页控制台**：用浏览器访问本机或局域网里的 Pi、Codex、OpenCode 等智能体，同时提供工作区文件管理和网页预览。
+**单文件、零第三方依赖的多智能体网页控制台**：用浏览器访问本机或局域网里的 Pi、Codex、OpenCode、Claude Code 等任意 CLI 智能体，自动发现、自动连接，同时提供工作区文件管理和网页预览。
 
 > 原名 `pi-web`，现更名为 **agent-web**。旧的 `PI_WEB_*` 环境变量、`~/.pi-web-state.json` 状态文件和 `x-pi-token` 请求头仍然兼容（详见[环境变量](#环境变量)）。
 >
@@ -8,17 +8,21 @@
 
 ## 功能特性
 
-- **多智能体**：自动探测 Pi、Codex、OpenCode 是否安装，读取各自可用模型并切换。
+- **任意智能体自动侦测连接**：启动时与运行期间持续扫描 `PATH` 与自定义配置，发现 Pi、Codex、OpenCode、Claude Code、Gemini CLI、Aider、Qwen Code、Cursor Agent 等已安装 CLI 后自动接入，新装或卸载无需重启；运行期间变化通过 SSE 实时同步到网页。
+- **通用 CLI 适配器**：任意智能体 CLI 都可以在 `~/.agent-web-agents.json` 或环境变量中声明命令、参数、提示词传入方式、输出格式（纯文本 / NDJSON 流）后直接使用，无需改代码。
 - **真正的流式输出**：文本、思考过程、工具调用都实时推送，所有支持的智能体均为逐字流式；接入约定见[接入新智能体](#接入新智能体)。
 - **历史会话**：可查看所有已接入智能体的历史会话列表，点击标题即可切换并继续对话；运行中也可切换，原会话在后台继续运行，多个会话可同时运行。
 - **所有接入的智能体都进历史列表**：Pi / Codex / OpenCode 有各自的会话读取器；以后新接入的智能体自动使用通用会话存档，无需额外适配。
 - **交互式 UI 请求**：支持扩展发起的 `confirm`、`select`、`input`、`editor` 和 `notify`。
-- **工作区文件管理**：目录浏览、面包屑导航、新建文件/目录、上传、删除、文本编辑、保存、重载。
-- **多类型文件查看**：文本编辑、Markdown 预览、图片预览、PDF 打开/下载、二进制下载。
+- **AI 回复富文本渲染**：对话过程中（流式阶段与最终消息）自动渲染 Markdown、LaTeX 公式、图片、音频和视频；流式刷新时复用已有媒体播放器节点，避免播放中断。
+- **Markdown 与公式**：支持标题、段落、强调、删除线、引用、列表、任务列表、表格、链接、行内代码、代码块（带复制按钮）以及 `$...$`、`$$...$$`、`\(...\)`、`\[...\]` 数学公式；内置 Temml（MIT）将 LaTeX 离线转换为 MathML，不依赖 CDN。
+- **媒体嵌入**：支持 `![说明](图片/音频/视频)`、`<img>`、`<audio>`、`<video>` 标签、裸媒体路径以及工作区相对路径，自动解析为可播放的图片/音频/视频元素。
+- **工作区文件管理**：目录浏览、面包屑导航、新建文件/目录、上传（最大 32MB）、删除、文本编辑、保存、重载。
+- **多类型文件查看**：文本编辑、Markdown + 公式预览、图片预览、音频播放、视频播放、PDF 打开/下载、二进制下载；音视频支持 HTTP Range 流式播放与拖动进度。
 - **网页预览**：默认在当前文件区内嵌 `iframe` 运行，也可点「浏览器打开」在新窗口打开；自动改写 HTML/CSS 根路径资源，沙箱隔离，并对 `localStorage`/`sessionStorage` 提供内存兜底。
 - **访问控制**：可选令牌（`AGENT_WEB_TOKEN`），支持查询参数、`Authorization: Bearer`、`X-Agent-Web-Token` 三种鉴权方式。
 - **多会话恢复**：会话 ID、历史、当前智能体与模型选择写入状态文件，重启后恢复。
-- **移动端适配**：响应式布局，手机端文件面板以抽屉形式打开。
+- **自适应网页**：桌面、平板、手机与横竖屏自适应布局；窄屏下顶栏自动拆分为两行，输入区与弹窗自适应视口，手机端文件面板以抽屉形式打开，触控设备自动增大点击区域。
 - **局域网访问**：监听 `0.0.0.0` 时打印所有局域网 IPv4 地址，并提供 `agentweb.local`（兼容 `piweb.local`）mDNS 解析。
 - **健壮性**：原子写入、工作区路径越界/符号链接逃逸防护、请求体与文件大小限制、SSE 心跳与重连、退出时清理子进程。
 
@@ -29,7 +33,9 @@
 | Pi | `pi --mode rpc`（JSONL RPC） | ✅ 文本、思考、工具实时 | ✅ `~/.pi/agent/sessions/` | 支持运行中继续输入（steer） |
 | Codex | `codex app-server --stdio`（JSON-RPC） | ✅ `item/agentMessage/delta` 等增量通知 | ✅ `$CODEX_HOME/sessions/` | 旧版不支持 app-server 时自动回退 `codex exec --json`（整段输出） |
 | OpenCode | 本地 `opencode serve` SSE 事件流 | ✅ 文本、思考、工具状态实时 | ✅ 本地服务会话列表 | 旧版（V1）回退 `opencode run --format json` |
-| 以后接入的智能体 | 按约定实现增量输出 | 遵循接入约定即可 | 自动通过通用会话存档进入列表 | 见[接入新智能体](#接入新智能体) |
+| Claude Code | `claude -p --output-format stream-json --verbose` | ✅ 文本、思考增量实时 | 通用会话存档 | 自动检测 `--include-partial-messages`，支持 `--resume` 多轮续接 |
+| Gemini CLI / Aider / Qwen Code / Cursor Agent | 内置 CLI 参数模板，按 PATH 自动发现 | ✅ 文本实时（逐块输出） | 通用会话存档 | 具体参数见 `KNOWN_AGENT_SPECS`，可在配置文件中覆盖 |
+| 任意自定义 CLI 智能体 | 配置文件 / `AGENT_WEB_AGENTS` 声明 | 纯文本或 NDJSON 流 | 通用会话存档 | 支持 `prompt_via`、`input_format`、`continue_args`、`env`、`timeout_seconds` |
 
 > 通用会话存档位于 `~/.agent-web-history/<agent>/<sessionId>.json`，凡是经由 agent-web 运行过的外部会话都会保存，是历史会话列表的兜底来源。
 
@@ -41,7 +47,7 @@
 | 依赖 | 无第三方 npm 依赖，仅使用 Node 内置模块 |
 | 前端 | 单文件内嵌 HTML + CSS + 原生 JavaScript |
 | 通信 | HTTP JSON API + Server-Sent Events（SSE） |
-| 智能体 | 已安装并在 `PATH` 中（或通过环境变量指定可执行文件）的 Pi / Codex / OpenCode |
+| 智能体 | 已安装并在 `PATH` 中（或通过环境变量指定可执行文件）的 Pi / Codex / OpenCode / Claude Code 等；其他 CLI 可在配置文件中声明 |
 | 平台 | Linux / macOS / Windows；也适用于 Android Termux / proot Ubuntu |
 
 ## 快速开始
@@ -85,7 +91,11 @@ AGENT_WEB_TOKEN=your-secret PORT=8099 HOST=0.0.0.0 node agent-web.mjs
 | `AGENT_WEB_CWD` / `PI_WEB_CWD` | 当前目录 | 工作区根目录，也是文件 API 和智能体进程的 `cwd` |
 | `AGENT_WEB_STATE` / `PI_WEB_STATE` | `~/.agent-web-state.json` | 会话状态持久化文件；若旧文件 `~/.pi-web-state.json` 存在且新文件不存在，自动沿用旧文件 |
 | `AGENT_WEB_HISTORY_DIR` / `PI_WEB_HISTORY_DIR` | 与状态文件同目录的 `.agent-web-history` | 通用会话存档目录；旧的 `.pi-web-history` 目录存在时自动沿用 |
-| `AGENT_WEB_AGENT` / `PI_WEB_AGENT` | `pi` | 初始智能体（`pi` / `codex` / `opencode`） |
+| `AGENT_WEB_AGENT` / `PI_WEB_AGENT` | `pi` | 初始智能体 ID（可为 `pi` / `codex` / `opencode`、自动发现的 `claude` / `gemini` 等或自定义智能体 ID） |
+| `AGENT_WEB_SCAN_MS` / `PI_WEB_SCAN_MS` | `15000` | 运行期间自动侦测 `PATH` 与自定义配置的间隔（毫秒）；设为 `0` 关闭定时扫描 |
+| `AGENT_WEB_AGENTS` / `PI_WEB_AGENTS` | 空 | 内联自定义智能体配置（JSON 数组或 `{"agents":[...]}`），优先级高于配置文件 |
+| `AGENT_WEB_AGENTS_FILE` / `PI_WEB_AGENTS_FILE` | 空 | 额外的自定义智能体配置文件路径；默认还会读取 `~/.agent-web-agents.json`、工作区 `.agent-web-agents.json` 和脚本目录 `agents.json` |
+| `AGENT_WEB_DEBUG_AGENTS` / `PI_WEB_DEBUG_AGENTS` | 关闭 | 设为 `1` 时在服务端日志输出各智能体探测耗时与可执行文件路径 |
 | `AGENT_WEB_ARGS` / `PI_WEB_ARGS` | 空 | 追加给 Pi RPC 启动命令的参数，空格分隔 |
 | `AGENT_WEB_MDNS` / `PI_WEB_MDNS` | 开启 | 设为 `0` 关闭 mDNS；仅 `HOST=0.0.0.0` 或 `::` 时启用 |
 | `PI_BIN` | `pi` | Pi CLI 可执行文件 |
@@ -103,6 +113,39 @@ AGENT_WEB_TOKEN=your-secret PORT=8099 HOST=0.0.0.0 node agent-web.mjs
 3. 点击 **停止** 中止当前任务；点击 **新建会话** 清空历史并开始新会话。
 4. 工具执行期间显示工具卡片；扩展请求弹出确认/选择/输入/编辑器对话框。
 
+### 富媒体渲染
+
+AI 回复、历史消息和 Markdown 文件预览共用同一套富文本渲染器，流式输出阶段也会实时渲染。
+
+#### Markdown
+
+支持标题、粗体、斜体、删除线、引用、有序/无序/嵌套列表、任务列表、表格、链接、行内代码、围栏代码块（带复制按钮）以及图片和媒体嵌入。
+
+#### 数学公式
+
+- 行内公式：`$E = mc^2$`、`\(a^2 + b^2 = c^2\)`
+- 块级公式：`$$...$$`、`\[...\]`、`\begin{aligned}...\end{aligned}`
+- 页面内嵌 Temml（MIT）离线将 LaTeX 转换为 MathML，不依赖 CDN，断网或局域网环境同样可用。
+
+#### 图片、音频与视频
+
+| 写法 | 渲染结果 |
+| --- | --- |
+| `![说明](demo.png)` | 图片 |
+| `![说明](sound.mp3)` / `![说明](sound.wav)` | 音频播放器 |
+| `![说明](demo.mp4)` | 视频播放器 |
+| `<img src="demo.png" alt="说明">` | 图片 |
+| `<audio controls src="sound.mp3"></audio>` | 音频播放器 |
+| `<video controls src="demo.mp4" poster="demo.png"></video>` | 视频播放器 |
+| 单独一行的 `demo.png` / `sound.wav` / `demo.mp4` | 自动识别并嵌入 |
+
+- 支持工作区相对路径（Markdown 文件相对于所在目录，聊天消息相对于工作区根目录）、工作区绝对路径、`/api/file/raw`、`http(s)://`、`data:` 以及 `sandbox:` 前缀。
+- 图片：`png / jpg / jpeg / gif / webp / svg / bmp / ico / avif`。
+- 音频：`mp3 / wav / ogg / oga / m4a / aac / flac / opus / weba / mid / midi`。
+- 视频：`mp4 / webm / mov / m4v / mkv / avi / ogv / 3gp / mpeg / mpg / m2ts`。
+- 流式输出期间复用已有音频/视频播放器节点，避免逐字刷新时重新加载或中断播放。
+- 详细语法、示例和浏览器兼容性见 [富媒体渲染与文件预览](docs/富媒体渲染与文件预览.md)。
+
 ### 历史会话
 
 点击顶部连接状态圆点左侧的 **历史** 按钮：
@@ -117,8 +160,8 @@ AGENT_WEB_TOKEN=your-secret PORT=8099 HOST=0.0.0.0 node agent-web.mjs
 
 - 目录项点击进入，面包屑返回上级。
 - 文本文件点击打开，修改后点击 **保存** 或 `Ctrl/Cmd + S`。
-- Markdown 文件有 **预览** 按钮；图片直接预览；PDF 提供新标签页打开/下载；二进制文件提供下载。
-- 支持新建文件、新建文件夹、上传（最大 8MB）、删除、从磁盘重载。
+- Markdown 文件有 **预览** 按钮，支持完整 Markdown、公式和媒体渲染；图片、音频、视频直接预览/播放；PDF 提供新标签页打开/下载；二进制文件提供下载。
+- 支持新建文件、新建文件夹、上传（最大 32MB）、删除、从磁盘重载。
 - 智能体执行工具或回合结束后会自动刷新目录和当前打开的文件（700ms 防抖）。
 
 ### 网页预览
@@ -138,7 +181,7 @@ AGENT_WEB_TOKEN=your-secret PORT=8099 HOST=0.0.0.0 node agent-web.mjs
 
 - 服务每次处理 `get_state` 响应时，将 `sessionId` 写入状态文件（权限 `0600`）。
 - 重启后如果未设置 `PI_SESSION_ID`，Pi 使用状态文件中的会话 ID 启动。
-- Codex / OpenCode 的会话 ID、消息历史，以及当前智能体和模型选择也会写入状态文件；重启后自动恢复。
+- Codex / OpenCode / 通用 CLI 智能体的会话 ID、消息历史，以及当前智能体和模型选择也会写入状态文件；重启后自动恢复。
 - 所有经由 agent-web 运行过的外部会话还会写入通用会话存档，作为历史列表与读取的兜底。
 
 ## HTTP API 摘要
@@ -150,15 +193,15 @@ AGENT_WEB_TOKEN=your-secret PORT=8099 HOST=0.0.0.0 node agent-web.mjs
 | GET | `/` | 返回内嵌单页控制台 |
 | GET | `/api/events` | SSE 事件流 |
 | GET | `/api/status` | 服务与当前状态 |
-| GET | `/api/agents` | 智能体与模型列表；`?refresh=1` 强制刷新 |
+| GET | `/api/agents` | 智能体与模型列表（含 `source` / `version` / `description`）；`?refresh=1` 强制刷新 |
 | POST | `/api/agent` | 切换智能体/模型：`{"agent":"codex","model":{"provider":"...","id":"..."}}` |
 | GET | `/api/history/sessions` | 所有智能体的历史会话列表：`{"sessions":[...],"warnings":[...]}` |
 | GET | `/api/history/session?agent=&id=` | 读取单个历史会话（含规范化后的 `messages`） |
 | POST | `/api/history/switch` | 切换到历史会话：`{"agent":"codex","id":"..."}` |
 | POST | `/api/command` | 向当前智能体发送命令（见下） |
 | GET | `/api/files?path=` | 列出工作区目录 |
-| GET | `/api/file?path=` | 读取文件（文本/图片/PDF/二进制分类） |
-| GET | `/api/file/raw?path=` | 原始文件响应；`&download=1` 下载 |
+| GET | `/api/file?path=` | 读取文件（文本/图片/音频/视频/PDF/二进制分类） |
+| GET/HEAD | `/api/file/raw?path=` | 原始文件流；支持 `Range`（`206` / `416`）和 `Accept-Ranges`，`&download=1` 下载 |
 | POST | `/api/file` | 写入/新建文件，支持 UTF-8 和 base64 |
 | POST | `/api/files/mkdir` | 新建目录 |
 | POST | `/api/files/delete` | 删除文件或目录 |
@@ -179,12 +222,55 @@ AGENT_WEB_TOKEN=your-secret PORT=8099 HOST=0.0.0.0 node agent-web.mjs
 
 ## 接入新智能体
 
-在 `agent-web.mjs` 中按以下步骤扩展，即可让新智能体具备对话、流式输出和历史会话能力：
+### 方式一：任意 CLI 声明式接入（推荐，无需改代码）
 
-1. **定义**：在 `AGENT_DEFS` / `AGENT_ORDER` 登记名称和可执行文件；在 `agentRuntime` 增加运行时状态，并在模型探测中读取其可用模型。
-2. **流式运行**（必须）：使用对方的增量接口（delta / SSE / JSON-RPC 通知）。收到增量后立即调用 `rt.appendText(delta)` / `rt.appendThinking(delta)`，不要等整段回复完成后才输出；工具调用使用 `tool_execution_start` / `tool_execution_end` 实时推送。只有对方确实不提供增量时，才在完成事件里整段补上。
+把配置写入 `~/.agent-web-agents.json`、工作区 `.agent-web-agents.json`、脚本目录 `agents.json`，或通过 `AGENT_WEB_AGENTS_FILE` 指定文件路径，也可以直接用 `AGENT_WEB_AGENTS` 传入 JSON。配置支持数组、`{"agents":[...]}` 或对象映射形式；完整示例见 [agents.example.json](agents.example.json)。
+
+```json
+[
+  {
+    "id": "my-agent",
+    "name": "My Agent",
+    "command": "my-agent",
+    "args": ["--print", "{{prompt}}"],
+    "prompt_via": "arg",
+    "input_format": "text",
+    "continue_args": ["--resume", "{{session_id}}", "{{prompt}}"],
+    "env": ["MY_AGENT_MODE=fast"],
+    "models": [{ "id": "default", "label": "默认模型", "default": true }],
+    "timeout_seconds": 600
+  }
+]
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` / `name` | 智能体 ID 与显示名；`id` 也作为 URL 与状态文件中的标识 |
+| `command` | 可执行文件名或路径；在 `PATH` 中自动解析，Windows 下优先匹配 `.exe` / `.cmd` / `.bat` |
+| `args` | 参数模板数组，支持 `{{prompt}}`、`{{session_id}}`、`{{model}}`、`{{cwd}}` 占位符 |
+| `prompt_via` | `arg`（通过参数传递）或 `stdin`（通过标准输入传递）；未填时根据 `args` 是否包含 `{{prompt}}` 推断 |
+| `input_format` | `text`（纯文本流）、`stream-json` / `jsonl` / `ndjson`（逐行 JSON 事件）或 `auto`（根据首个非空字符自动判断） |
+| `continue_args` | 同一会话后续轮次的参数模板；不填则每轮都使用 `args` |
+| `env` | 追加环境变量，可为 `["KEY=VALUE"]` 或对象 |
+| `models` / `default_model` / `model_args` | 可选模型列表、默认模型 ID，以及选择非默认模型时追加的参数模板 |
+| `timeout_seconds` | 单次执行超时秒数，默认 `600`，最大 `3600` |
+| `disabled` | 设为 `true` 可隐藏内置自动发现项或禁用一个配置项 |
+| `probe_version` | 设为 `true` 时探测阶段额外执行 `--version` 并展示版本号 |
+
+内置自动发现目录包括 `claude`、`gemini`、`aider`、`qwen`、`cursor-agent`（以及原生适配器 `pi` / `codex` / `opencode`）。同名自定义配置会覆盖内置项。NDJSON 解析兼容 Claude Code `stream_event` / `assistant` / `result`、Gemini CLI、Codex `item.completed`、OpenAI 兼容 `choices[].delta` 以及常见 `delta` / `text` 事件。
+
+公式与媒体渲染细节见 [富媒体渲染与文件预览](docs/富媒体渲染与文件预览.md)。
+
+服务运行期间每 `AGENT_WEB_SCAN_MS` 毫秒扫描一次可执行文件与配置变化；新增或移除智能体后会自动刷新缓存并通过 SSE `agents` 事件通知所有网页，无需重启服务。也可以点击网页顶部的 **⟳** 按钮或调用 `GET /api/agents?refresh=1` 立即重新探测。
+
+### 方式二：原生协议适配器（修改代码）
+
+需要支持智能体专有的流式 RPC / SSE 协议时，在 `agent-web.mjs` 中扩展：
+
+1. **定义**：在 `AGENT_DEFS` 登记原生智能体；通用 CLI 使用 `KNOWN_AGENT_SPECS` 或自定义配置。模型探测在 `detectAgents()` 中统一处理。
+2. **流式运行**：使用对方的增量接口，收到增量后立即调用 `rt.appendText(delta)` / `rt.appendThinking(delta)`，工具调用使用 `tool_execution_start` / `tool_execution_end` 实时推送。
 3. **结束收尾**：结束时调用 `finalizeExternalRun()`（或 `finishExternalRun()`），会自动保存历史并写入通用会话存档。
-4. **历史会话**（可选）：如果对方有自己的会话存储，在 `HISTORY_PROVIDERS` 中登记 `list` / `get` / `switchTo`。没有登记时，历史列表会自动使用通用会话存档，仍可查看和切换。
+4. **历史会话**（可选）：如果对方有自己的会话存储，在 `HISTORY_PROVIDERS` 中登记 `list` / `get` / `switchTo`；没有登记时自动使用通用会话存档。
 
 `AGENT_DEFS` 上方有同样的接入约定注释，便于对照。
 
@@ -217,8 +303,16 @@ done
 - 预览页在 `localStorage` 被沙箱禁止时的内存兜底；
 - 服务重启后 Pi 会话保留；
 - 多智能体模型探测与缓存、运行中切换策略、多会话并行；
+- 任意智能体自动发现：内置 CLI 目录、自定义 `.agent-web-agents.json`、运行期间新出现的 CLI 自动推送 SSE `agents` 事件；
+- Windows 下 `.cmd` / `.bat` 包装器解析与进程树终止；
+- Claude Code 流式思考/文本解析、结果去重与 `--resume` 多轮续接；
 - Codex app-server 增量流式输出、中止、同会话续接；
-- 所有智能体（Pi / Codex / OpenCode / 仅有通用存档的智能体）的历史会话列表、读取和切换。
+- 所有智能体（Pi / Codex / OpenCode / Claude Code / 自定义 CLI）的历史会话列表、读取和切换；
+- 响应式布局在 320 / 360 / 768 / 1440 宽度下无横向溢出，手机端文件抽屉打开/关闭与桌面/移动切换正常。
+- AI 流式回复与最终消息中的 Markdown、行内/块级公式、图片、音频、视频、表格和代码块渲染；
+- Markdown 文件预览、相对路径媒体解析、图片/音频/视频文件直接预览；
+- 音视频 HTTP Range 请求（`206 Partial Content`）、HEAD、无效范围 `416` 与拖动播放；
+- 流式刷新期间复用音频/视频播放器节点，不重复加载或中断播放。
 
 详细测试用例、结果和限制见[详细设计文档](docs/设计文档.md#6-项目测试)。
 
@@ -251,6 +345,8 @@ done
 agent-web.mjs              单文件服务端 + 内嵌前端控制台
 README.md                  项目说明
 docs/设计文档.md           需求、架构、详细设计、代码设计、测试与运维
+docs/富媒体渲染与文件预览.md  Markdown / 公式 / 图片 / 音频 / 视频渲染与预览说明
+agents.example.json        自定义智能体配置示例
 ```
 
 工作区中其他文件是运行过程中产生的示例、下载或测试素材，不属于本项目。
@@ -262,3 +358,5 @@ docs/设计文档.md           需求、架构、详细设计、代码设计、�
 - 预览页沙箱下 `localStorage` 使用内存兜底，刷新后不保留；如页面需要持久存储，应改为同源独立部署。
 - 流式输出依赖各智能体的增量接口；对方不提供增量时（如旧版 Codex CLI），只能按完成事件整段输出。
 - 仅有通用存档的智能体会话不能续接到智能体自身的会话存储，仅保存和展示历史消息。
+- 自动发现只负责识别已安装的 CLI；各 CLI 自身的登录、模型配置和权限策略仍由其配置文件或环境变量决定。
+- 公式通过浏览器原生 MathML 渲染（Chrome 109+、Firefox、Safari 16.4+ 等现代浏览器支持）；极旧浏览器会回退显示 TeX 源码。
