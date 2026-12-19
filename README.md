@@ -1,10 +1,10 @@
 # agent-web
 
-![version](https://img.shields.io/badge/version-v2.0.0-blue)
+![version](https://img.shields.io/badge/version-v2.1.0-blue)
 
-**单文件、零第三方依赖的多智能体网页控制台**：用浏览器访问本机或局域网里的 Pi、Codex、OpenCode、Claude Code 等任意 CLI 智能体，自动发现、自动连接，同时提供工作区文件管理和网页预览；支持多用户网关（进程级隔离）与多智能体群聊。
+**单文件、零第三方依赖的多智能体网页控制台**：用浏览器访问本机或局域网里的 Pi、Codex、OpenCode、Claude Code 等任意 CLI 智能体，自动发现、自动连接，同时提供工作区文件管理和网页预览；支持多用户网关（进程级隔离）、多智能体群聊与远程生成文件回传渲染。
 
-> 当前版本：**v2.0.0**（多用户网关 + 用户隔离 + 智能体群聊，详见 [CHANGELOG.md](CHANGELOG.md)）
+> 当前版本：**v2.1.0**（远程智能体文件回传与对话内渲染、@ 全部智能体、群聊渲染统一、紧凑单行工具栏，详见 [CHANGELOG.md](CHANGELOG.md)）
 
 > 原名 `pi-web`，现更名为 **agent-web**。旧的 `PI_WEB_*` 环境变量、`~/.pi-web-state.json` 状态文件和 `x-pi-token` 请求头仍然兼容（详见[环境变量](#环境变量)）。
 >
@@ -32,6 +32,8 @@
 - **健壮性**：原子写入、工作区路径越界/符号链接逃逸防护、请求体与文件大小限制、SSE 心跳与重连、退出时清理子进程。
 - **多用户网关**：新增 `agent-gateway.mjs`，按用户令牌/Cookie 鉴权，为每个用户启动独立 worker 进程，拥有独立工作区、会话状态、历史存档与智能体配置；支持并发请求、空闲回收、崩溃重启与最大进程数限制。
 - **远程智能体**：智能体配置支持 `kind: "remote"`，可连接另一台 agent-web 实例（流式 SSE 协议）或 OpenAI 兼容服务；网页“智能体管理”中可添加、测试与删除。
+- **远程文件回传与渲染**：远程智能体（agent-web 协议）执行前后对比工作区，将本次新生成/修改的文件下载保存到当前用户工作区 `remote-files/<远程智能体ID>/...`；图片/音频/视频在对话中直接内嵌显示，HTML/PDF 生成预览链接，其他文件生成工作区链接。
+- **智能体群聊**：与单聊共用同一交流界面，顶部工具栏以紧凑单行滚动胶囊展示全部智能体，点击图标选中/取消；支持顺序发言与并行同时回答、共享上下文、每成员默认/单独模型、`@成员` 定向（`@` 列表列出全部可用智能体，未选中成员本轮临时加入）；群聊流式渲染与单聊统一（思考过程、工具调用、富媒体等）。
 - **登录与智能体管理界面**：新增登录遮罩、HttpOnly Cookie 会话、用户菜单、智能体管理弹窗（探测状态、探测错误、测试连接、远程智能体表单），并统一深色/浅色令牌与移动端自适应样式。
 - **智能体调用修复**：模型探测为空时回退默认模型；调用时复用探测阶段解析出的绝对路径；新增 `POST /api/agents/test` 返回真实启动错误。
 
@@ -166,6 +168,9 @@ AGENT_WEB_USERS_FILE=./users.json PORT=8090 HOST=0.0.0.0 node agent-gateway.mjs
 | `AGENT_WEB_MULTI_USER` | 关闭 | 内部使用：网关注入 `1`，worker 的 `/api/me` 据此报告 `multiUser: true` |
 | `AGENT_WEB_LOGIN_MAX_FAILS` | `20` | 网关登录限速：同一 IP 在 5 分钟窗口内允许的最大失败次数，超过返回 429 |
 | `AGENT_WEB_GROUP_TIMEOUT_SECONDS` | `600` | 群聊单个成员单轮回复的最长时间（秒） |
+| `AGENT_WEB_REMOTE_MAX_FILES` | `32` | 远程智能体单次回传文件数上限 |
+| `AGENT_WEB_REMOTE_MAX_FILE_BYTES` | `33554432` | 远程单文件回传大小上限（32MB） |
+| `AGENT_WEB_REMOTE_MAX_TOTAL_BYTES` | `67108864` | 远程单次回传总大小上限（64MB） |
 
 ## 使用说明
 
@@ -391,7 +396,10 @@ Gemini CLI 运行参数已带 `--session-id {{session_id}}`（首次）与 `--re
 ]
 ```
 
-- `protocol: "agent-web"`：调用远端 `POST /api/remote/prompt`，以 SSE 流式转发 `record`（与本地智能体相同的 `message_update` / `tool_execution_*` / `agent_settled` 记录格式），远端新增 `{"type":"session","sessionId":...}`、`{"type":"done"}` 事件。
+- `protocol: "agent-web"`：调用远端 `POST /api/remote/prompt`，以 SSE 流式转发 `record`（与本地智能体相同的 `message_update` / `tool_execution_*` / `agent_settled` 记录格式），远端新增 `{"type":"session","sessionId":...}`、`{"type":"files","files":[...]}`、`{"type":"done"}` 事件。
+  - **远程文件回传**：远端执行前对工作区做快照，结束后对比出本次新生成/修改的文件（跳过 `.git`、`node_modules` 等），在 `done` 前发送 `files` 清单；调用方逐一下载远端 `/api/file/raw?path=...`，保存到**当前用户自己的本地工作区** `remote-files/<远程智能体ID>/<原相对路径>`（保留子目录），然后才完成本次回复。
+  - **对话页内渲染**：回传文件会在助手回复中追加渲染块——图片/音频/视频（png/jpg/gif/webp/svg 等、mp3/wav 等、mp4/webm 等）直接内嵌为图片或播放器；HTML/PDF 生成可点击的 `/preview/...` 预览链接；其他文件生成原始文件链接并列出保存路径。历史会话重新打开时同样渲染。
+  - 限制：单次最多 32 个文件、单文件 32MB、总计 64MB；可用 `AGENT_WEB_REMOTE_MAX_FILES`、`AGENT_WEB_REMOTE_MAX_FILE_BYTES`、`AGENT_WEB_REMOTE_MAX_TOTAL_BYTES` 调整；超限或下载失败会在对话中给出提示。
 - `protocol: "openai"`：调用 `POST {url}/v1/chat/completions`（`stream: true`），解析 `choices[].delta.content`。
 - 探测阶段会请求远端 `/api/agents` 或 `/v1/models`；探测失败仍标记可用并返回 `probeError`，可点 **测试** 重试。
 - 同一智能体同一时刻只允许一个运行中的远程对话；忙时返回 409。

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FAKE_AGENT = path.join(ROOT, "test", "fake-agent.mjs");
 const FAKE_FAIL = path.join(ROOT, "test", "fake-fail.mjs");
+const FAKE_FILE_AGENT = path.join(ROOT, "test", "fake-file-agent.mjs");
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix || "agent-web-test-"));
@@ -483,7 +484,10 @@ test("远程智能体：agent-web 协议、OpenAI 协议与探测失败回退", 
   const serverB = await startProcess("agent-web.mjs", {
     AGENT_WEB_CWD: path.join(tmpB, "ws"),
     AGENT_WEB_TOKEN: tokenB,
-    AGENT_WEB_AGENTS: JSON.stringify([fakeSpec("fakecli", { env: ["FAKE_DELAY_MS=50"] })]),
+    AGENT_WEB_AGENTS: JSON.stringify([
+      fakeSpec("fakecli", { env: ["FAKE_DELAY_MS=50"] }),
+      fakeSpec("filecli", { args: [FAKE_FILE_AGENT, "--prompt", "{{prompt}}"], env: ["FAKE_DELAY_MS=30"] }),
+    ]),
     AGENT_WEB_STATE: path.join(tmpB, "state.json"),
     AGENT_WEB_HISTORY_DIR: path.join(tmpB, "history"),
     AGENT_WEB_SCAN_MS: "0",
@@ -551,6 +555,17 @@ test("远程智能体：agent-web 协议、OpenAI 协议与探测失败回退", 
       token: "sk-test",
       model: "mock-model",
       models: [{ id: "mock-model", label: "mock-model", default: true }],
+      timeout_seconds: 30,
+    },
+    {
+      id: "remote-file",
+      name: "Remote File Agent",
+      kind: "remote",
+      protocol: "agent-web",
+      url: serverB.base,
+      token: tokenB,
+      remote_agent: "filecli",
+      models: [{ id: "default", label: "远端默认", default: true }],
       timeout_seconds: 30,
     },
     {
@@ -642,6 +657,38 @@ test("远程智能体：agent-web 协议、OpenAI 协议与探测失败回退", 
   assert.match(assistantText(msgsOpenai), /Mock reply for openai-hi/);
   assert.ok(openaiHits.some((h) => h.startsWith("POST /v1/chat/completions")), "应调用 OpenAI 兼容接口");
   assert.ok(openaiHits.some((h) => h.includes("Bearer sk-test")), "应携带 Bearer 令牌");
+
+  // 远程智能体生成的文件：回传到本地用户工作区，并在回复中带内嵌渲染块与文件链接
+  pick = await api(serverA.base, tokenA, "/api/agent", { method: "POST", body: { agent: "remote-file" } });
+  assert.equal(pick.json.ok, true, JSON.stringify(pick.json));
+  const promptFiles = await api(serverA.base, tokenA, "/api/command", { method: "POST", body: { type: "prompt", message: "generate-files" } });
+  assert.equal(promptFiles.json.success, true, JSON.stringify(promptFiles.json));
+  const msgsFiles = await waitFor(async () => {
+    const list = await getMessages(serverA.base, tokenA);
+    const last = list.filter((m) => m.role === "assistant").pop();
+    const txt = assistantText([last]);
+    return txt.includes("FILE_REPLY:generate-files") && txt.includes("remote-files/remote-file/out/report.md") ? list : null;
+  }, 12000);
+  const lastAssistant = msgsFiles.filter((m) => m.role === "assistant").pop();
+  const blocks = Array.isArray(lastAssistant.content) ? lastAssistant.content : [];
+  const pngBlock = blocks.find((b) => b && b.type === "image" && /remote-files\/remote-file\/chart\.png$/.test(String(b.path || "")));
+  assert.ok(pngBlock, "回复中应包含图片渲染块: " + JSON.stringify(blocks));
+  const linkBlock = blocks.find((b) => b && b.type === "text" && String(b.text || "").includes("remote-files/remote-file/out/report.md"));
+  assert.ok(linkBlock, "回复中应包含保存文件的链接块: " + JSON.stringify(blocks));
+  const localPng = path.join(tmpA, "ws", "remote-files", "remote-file", "chart.png");
+  const localMd = path.join(tmpA, "ws", "remote-files", "remote-file", "out", "report.md");
+  assert.ok(fs.existsSync(localPng), "图片应回传到本地工作区: " + localPng);
+  assert.ok(fs.existsSync(localMd), "Markdown 应回传到本地工作区: " + localMd);
+  assert.equal(fs.readFileSync(localMd, "utf8"), "# 远程报告\n\n由远程智能体生成\n");
+  assert.ok(fs.readFileSync(localPng).length > 0);
+  // 本地可通过文件/预览接口读取
+  const rawRes = await fetch(serverA.base + "/api/file/raw?path=" + encodeURIComponent("remote-files/remote-file/chart.png") + "&token=" + tokenA);
+  assert.equal(rawRes.status, 200);
+  const rawBuf = Buffer.from(await rawRes.arrayBuffer());
+  assert.equal(rawBuf.length, fs.statSync(localPng).size);
+  const fileMeta = await api(serverA.base, tokenA, "/api/file?path=" + encodeURIComponent("remote-files/remote-file/out/report.md"));
+  assert.equal(fileMeta.status, 200, fileMeta.text);
+  assert.match(fileMeta.json.content || "", /远程报告/);
   await sseA.close();
 });
 

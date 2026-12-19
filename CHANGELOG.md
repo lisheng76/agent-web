@@ -1,5 +1,25 @@
 # 更新日志
 
+## v2.1.0（2026-12-19）
+
+### 新增
+- **远程智能体文件回传**：agent-web 远端协议在智能体执行前后对工作区做快照，对比出新生成/修改的文件（最多 6000 条扫描，过滤 `.git`、`node_modules`、缓存目录与符号链接），在 `done` 前发送 `{"type":"files","files":[{"path","size","mtimeMs"}]}`；调用方逐个从远端 `/api/file/raw` 下载并保存到当前用户工作区 `remote-files/<远程智能体ID>/<原相对路径>`（保留子目录），全部传输完成后才结束回复。
+- **对话页面内渲染远程文件**：回传文件追加到助手消息内容块——图片（png/jpg/gif/webp/svg 等）/音频（mp3/wav 等）/视频（mp4/webm 等）直接内嵌为图片或播放器；HTML/PDF 生成 `/preview/...` 预览链接；其他文件生成可点击的工作区链接，并显示保存目录；历史会话重开与群聊远程成员同样生效。
+- **远程文件限制配置**：`AGENT_WEB_REMOTE_MAX_FILES`（默认 32）、`AGENT_WEB_REMOTE_MAX_FILE_BYTES`（默认 32MB）、`AGENT_WEB_REMOTE_MAX_TOTAL_BYTES`（默认 64MB）；超限或传输失败在对话中提示。
+- **@ 智能体列表增强**：群聊输入 `@` 弹出**全部可用智能体**（不只是已选成员）；已选标注 `群成员 #顺序`，未选标注 `未选中·@后加入`，支持按名称/ID 过滤、↑↓/Enter/Tab、Esc 与触屏点击；`@` 未选成员本轮临时加入回答且不修改已保存成员配置；未选择成员时也可直接 `@智能体` 对话。
+- **@ 定向增强**：`@` 可出现在消息任意位置、可多个；支持显示名（含空格）或智能体 ID 匹配；发送给成员的提示会移除 `@成员` 标记。
+
+### 优化与修复
+- **群聊渲染与单聊完全统一**：抽出 `beginLiveRow / updateLiveFor / paintLiveFor` 通用流式渲染，群聊与单聊共用；思考过程折叠块、toolcall 块、富媒体节点复用、`tool_execution_*` 工具卡片、`toolResult`、`extension_ui_request`、`queue_update` 全部与单聊一致；最终消息复用 `renderMessage / assistantHtml` 并保留成员原始内容块（thinking / text / toolCall / 图片等）。
+- **工具栏更紧凑**：群聊模式隐藏刷新按钮；智能体胶囊改为单行横向滚动（不再换行堆叠），高度 30px、头像 22px，间距与字号收紧；移动端「⚙ 设置」改为图标按钮，模式切换按钮更小，大幅减少顶栏纵向占用。
+- **成员选择弹窗移动端优化**：固定底部保存栏（`group-foot`），内容区内部滚动，修复手机看不到保存按钮的问题；复选框/触控目标增大，新增已选数量与顺序提示，其他弹窗边距同步收紧。
+- **健壮性**：修复远程运行复用时上一次文件块残留到下一次回复的问题；`finishExternalRun` 支持附加内容块（`extraBlocks`）。
+
+### 测试
+- 新增 `test/fake-file-agent.mjs` 生成 `chart.png` 与 `out/report.md`；远程智能体测试覆盖文件回传到本地工作区、内容校验、回复内含 `image` 渲染块与文件链接块、本地 `/api/file/raw` 与 `/api/file` 可读取。
+- 群聊测试覆盖 @ 消息中间/含空格显示名/@ 未选中智能体临时加入且不改变已选配置。
+- `node --test test/integration.test.mjs`：4 tests / 4 pass / 0 fail。
+
 ## v2.0.0（2026-12-19）
 
 ### 新增

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// agent-web.mjs —— 单文件、零依赖的多智能体网页控制台（v2.0.0）
+// agent-web.mjs —— 单文件、零依赖的多智能体网页控制台（v2.1.0）
 // 用法:
 //   node agent-web.mjs
 //   浏览器打开 http://127.0.0.1:8090
@@ -107,6 +107,18 @@ const MAX_TEXT_SIZE = 2 * 1024 * 1024;
 const MAX_UPLOAD_SIZE = 32 * 1024 * 1024;
 const MAX_RAW_SIZE = 1024 * 1024 * 1024;
 const MAX_LIST_ENTRIES = 2000;
+const REMOTE_TRANSFER_MAX_FILES = (function () {
+  const n = Number(envVar("REMOTE_MAX_FILES") || 32);
+  return Number.isFinite(n) && n > 0 ? Math.min(256, Math.floor(n)) : 32;
+})();
+const REMOTE_TRANSFER_MAX_FILE_BYTES = (function () {
+  const n = Number(envVar("REMOTE_MAX_FILE_BYTES") || 32 * 1024 * 1024);
+  return Number.isFinite(n) && n > 0 ? Math.min(512 * 1024 * 1024, Math.floor(n)) : 32 * 1024 * 1024;
+})();
+const REMOTE_TRANSFER_MAX_TOTAL_BYTES = (function () {
+  const n = Number(envVar("REMOTE_MAX_TOTAL_BYTES") || 64 * 1024 * 1024);
+  return Number.isFinite(n) && n > 0 ? Math.min(1024 * 1024 * 1024, Math.floor(n)) : 64 * 1024 * 1024;
+})();
 
 const MIME_BY_EXT = {
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -1679,6 +1691,148 @@ function remoteAuthHeaders(spec) {
     headers["X-Agent-Web-Token"] = spec.token;
   }
   return headers;
+}
+/* ----- 远程智能体文件回传：工作区快照、下载到本地工作区并生成渲染块 ----- */
+async function snapshotWorkspaceFiles() {
+  const out = new Map();
+  const limit = 6000;
+  const stack = [""];
+  while (stack.length) {
+    const relDir = stack.pop();
+    const absDir = relDir ? path.join(WORKSPACE_REAL, relDir) : WORKSPACE_REAL;
+    let entries;
+    try {
+      entries = await fsp.readdir(absDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (out.size >= limit) break;
+      const name = ent.name;
+      if (!name || name.startsWith(".agent-web") || name.startsWith(".pi-web")) continue;
+      const rel = relDir ? relDir + "/" + name : name;
+      const abs = path.join(absDir, name);
+      if (ent.isDirectory()) {
+        if (SKIP_NAMES.has(name)) continue;
+        stack.push(rel);
+      } else if (ent.isFile()) {
+        try {
+          const st = await fsp.stat(abs);
+          out.set(rel, { size: st.size, mtimeMs: st.mtimeMs });
+        } catch { /* ignore */ }
+      }
+    }
+  }
+  return out;
+}
+function diffWorkspaceFileSnapshots(before, after) {
+  const changed = [];
+  for (const [rel, info] of after) {
+    const prev = before && before.get(rel);
+    if (prev && prev.size === info.size && prev.mtimeMs === info.mtimeMs) continue;
+    if (info.size > REMOTE_TRANSFER_MAX_FILE_BYTES) continue;
+    changed.push({ path: rel, size: info.size, mtimeMs: info.mtimeMs });
+  }
+  changed.sort((a, b) => a.path.localeCompare(b.path));
+  return changed.slice(0, REMOTE_TRANSFER_MAX_FILES);
+}
+function safeRemoteRelPath(rel) {
+  const s = String(rel == null ? "" : rel).replace(/\\/g, "/");
+  if (!s || s.includes("\0")) return "";
+  const segs = s.split("/").filter((x) => x.length > 0);
+  if (!segs.length) return "";
+  for (const seg of segs) {
+    if (seg === "." || seg === ".." || /^[A-Za-z]:/.test(seg) || /[\x00-\x1f]/.test(seg)) return "";
+  }
+  return segs.join("/");
+}
+async function transferRemoteFiles(spec, agentId, files) {
+  const list = Array.isArray(files) ? files : [];
+  const saved = [];
+  let total = 0;
+  const agentDir = archiveSafeName(agentId);
+  for (const item of list) {
+    if (saved.length >= REMOTE_TRANSFER_MAX_FILES) break;
+    const sourceRel = safeRemoteRelPath(item && item.path);
+    if (!sourceRel) continue;
+    const destRel = "remote-files/" + agentDir + "/" + sourceRel;
+    const destAbs = path.resolve(WORKSPACE_REAL, destRel);
+    if (!insideWorkspace(destAbs) || sameFsPath(destAbs, WORKSPACE_REAL)) continue;
+    const headers = remoteAuthHeaders(spec);
+    headers.Accept = "*/*";
+    let res;
+    try {
+      res = await fetch(String(spec.url || "").replace(/\/+$/, "") + "/api/file/raw?path=" + encodeURIComponent(sourceRel), {
+        headers,
+        signal: AbortSignal.timeout(30000),
+      });
+    } catch {
+      continue;
+    }
+    if (!res.ok || !res.body) {
+      try { if (res.body) await res.body.cancel(); } catch { /* ignore */ }
+      continue;
+    }
+    let buf;
+    try {
+      buf = Buffer.from(await res.arrayBuffer());
+    } catch {
+      continue;
+    }
+    if (buf.length > REMOTE_TRANSFER_MAX_FILE_BYTES) continue;
+    if (total + buf.length > REMOTE_TRANSFER_MAX_TOTAL_BYTES) continue;
+    let tmp = "";
+    try {
+      await fsp.mkdir(path.dirname(destAbs), { recursive: true });
+      tmp = destAbs + ".remote-tmp-" + randomUUID().slice(0, 8);
+      await fsp.writeFile(tmp, buf);
+      await fsp.rename(tmp, destAbs);
+      tmp = "";
+    } catch {
+      if (tmp) {
+        try { await fsp.unlink(tmp); } catch { /* ignore */ }
+      }
+      continue;
+    }
+    total += buf.length;
+    saved.push({
+      path: destRel,
+      name: sourceRel.slice(sourceRel.lastIndexOf("/") + 1),
+      size: buf.length,
+    });
+  }
+  return saved;
+}
+function buildRemoteFileBlocks(agentId, saved) {
+  if (!Array.isArray(saved) || !saved.length) return [];
+  const blocks = [];
+  const lines = [];
+  const dir = "remote-files/" + archiveSafeName(agentId) + "/";
+  lines.push("📎 已接收远程智能体文件并保存到工作区 `" + dir + "`：");
+  const mediaBlocks = [];
+  for (const f of saved) {
+    const ext = path.extname(f.name).toLowerCase();
+    const label = String(f.name || f.path).replace(/([\[\]])/g, "\\$1");
+    if (IMAGE_EXTS.has(ext)) {
+      lines.push("- " + label + "（已内嵌显示）");
+      mediaBlocks.push({ type: "image", path: f.path, alt: f.name });
+    } else if (AUDIO_EXTS.has(ext)) {
+      lines.push("- " + label + "（已内嵌显示）");
+      mediaBlocks.push({ type: "audio", path: f.path, alt: f.name });
+    } else if (VIDEO_EXTS.has(ext)) {
+      lines.push("- " + label + "（已内嵌显示）");
+      mediaBlocks.push({ type: "video", path: f.path, alt: f.name });
+    } else if (ext === ".html" || ext === ".htm" || ext === ".xhtml" || ext === ".pdf") {
+      const prev = "/preview/" + f.path.split("/").map(encodeURIComponent).join("/");
+      lines.push("- [" + label + "](" + prev + ")");
+    } else {
+      const target = /[\s()]/.test(f.path) ? "<" + f.path + ">" : f.path;
+      lines.push("- [" + label + "](" + target + ")");
+    }
+  }
+  blocks.push({ type: "text", text: lines.join("\n") });
+  for (const b of mediaBlocks) blocks.push(b);
+  return blocks;
 }
 async function probeRemoteAgent(spec) {
   const models = [];
@@ -3323,7 +3477,8 @@ function applyRemoteRecord(rt, agentId, rec) {
   if (!rec || typeof rec !== "object") return;
   const type = rec.type;
   if (type === "agent_settled") {
-    finalizeRemoteRun(agentId, rt, "stop", "");
+    // 不立即收尾：等待远端在 done 前发送 files 清单（文件回传完成后在 done 收尾）。
+    rt.remoteSettled = true;
     return;
   }
   if (type === "error") {
@@ -3358,9 +3513,35 @@ function applyRemoteRecord(rt, agentId, rec) {
   }
   emitAgentRecordFor(rt, rec);
 }
+function beginRemoteFinish(agentId, rt, spec, stopReason, errorMessage) {
+  if (!rt || rt.finalized) return Promise.resolve();
+  if (rt.remoteFinishPromise) return rt.remoteFinishPromise;
+  rt.remoteFinishPromise = (async () => {
+    if (!rt.aborted && Array.isArray(rt.remoteFiles) && rt.remoteFiles.length) {
+      try {
+        const saved = await transferRemoteFiles(spec, agentId, rt.remoteFiles);
+        if (saved.length) {
+          rt.extraBlocks = buildRemoteFileBlocks(agentId, saved);
+        } else {
+          rt.extraBlocks = [{ type: "text", text: "\n\n⚠ 远程智能体生成的文件传输失败或超出大小限制，未能保存到本地工作区。" }];
+        }
+      } catch (err) {
+        rt.extraBlocks = [{ type: "text", text: "\n\n⚠ 远程文件传输失败：" + String((err && err.message) || err) }];
+      }
+    }
+    if (!rt.finalized) {
+      finalizeRemoteRun(agentId, rt, rt.aborted ? "aborted" : (stopReason || "stop"), errorMessage || "");
+    }
+  })();
+  return rt.remoteFinishPromise;
+}
 function startRemoteAgentPrompt(agentId, rt, text, model, spec) {
   initExternalRun(rt);
   rt.__genericAgent = agentId;
+  rt.remoteFiles = null;
+  rt.extraBlocks = null;
+  rt.remoteFinishPromise = null;
+  rt.remoteSettled = false;
   const ac = new AbortController();
   rt.remoteAbort = ac;
   rt.remoteTimer = null;
@@ -3417,8 +3598,12 @@ function startRemoteAgentPrompt(agentId, rt, text, model, spec) {
       return;
     }
     if (ev.type === "record") return applyRemoteRecord(rt, agentId, ev.record);
+    if (ev.type === "files") {
+      rt.remoteFiles = Array.isArray(ev.files) ? ev.files : [];
+      return;
+    }
     if (ev.type === "done") {
-      finalizeRemoteRun(agentId, rt, "stop", "");
+      beginRemoteFinish(agentId, rt, spec, "stop", "");
       return;
     }
     if (ev.type === "error") {
@@ -3446,7 +3631,7 @@ function startRemoteAgentPrompt(agentId, rt, text, model, spec) {
         dataLines = [];
         if (!payload) return;
         if (payload === "[DONE]") {
-          finalizeRemoteRun(agentId, rt, "stop", "");
+          beginRemoteFinish(agentId, rt, spec, "stop", "");
           return;
         }
         let ev;
@@ -3487,7 +3672,8 @@ function startRemoteAgentPrompt(agentId, rt, text, model, spec) {
         }
       }
       dispatch();
-      if (!rt.finalized) finalizeRemoteRun(agentId, rt, rt.aborted ? "aborted" : "stop", "");
+      if (rt.remoteFinishPromise) await rt.remoteFinishPromise;
+      if (!rt.finalized) await beginRemoteFinish(agentId, rt, spec, rt.aborted ? "aborted" : "stop", "");
     } catch (err) {
       if (rt.finalized) return;
       if (rt.aborted || (err && err.name === "AbortError")) {
@@ -3881,6 +4067,9 @@ function finishExternalRun(agentId, rt, stopReason, errorMessage) {
   const content = [];
   if (rt.thinkText) content.push({ type: "thinking", thinking: rt.thinkText });
   if (rt.text) content.push({ type: "text", text: rt.text });
+  if (Array.isArray(rt.extraBlocks) && rt.extraBlocks.length) {
+    for (const b of rt.extraBlocks) if (b) content.push(b);
+  }
   const msg = {
     role: "assistant",
     content,
@@ -6182,6 +6371,13 @@ async function handleRemotePrompt(req, res, url) {
   if (runningAgentIds().includes(agentId)) {
     return sendJson(res, 409, { ok: false, error: "该智能体正在运行，请稍后再试" });
   }
+  // 执行前快照工作区文件，结束后对比出本次新生成/修改的文件回传给调用方。
+  let filesBefore = null;
+  try {
+    filesBefore = await snapshotWorkspaceFiles();
+  } catch {
+    filesBefore = null;
+  }
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-cache, no-transform",
@@ -6214,6 +6410,22 @@ async function handleRemotePrompt(req, res, url) {
       /* ignore */
     }
   };
+  let filesFinishScheduled = false;
+  const finishWithFiles = async () => {
+    if (filesFinishScheduled || done) return;
+    filesFinishScheduled = true;
+    let changed = [];
+    try {
+      if (filesBefore) {
+        const filesAfter = await snapshotWorkspaceFiles();
+        changed = diffWorkspaceFileSnapshots(filesBefore, filesAfter);
+      }
+    } catch {
+      changed = [];
+    }
+    if (changed.length) send({ type: "files", files: changed });
+    finish();
+  };
   sink = {
     agent: agentId,
     sessionId: requestedSession || null,
@@ -6224,7 +6436,7 @@ async function handleRemotePrompt(req, res, url) {
       } catch {
         closed = true;
       }
-      if (rec && rec.type === "agent_settled") finish();
+      if (rec && rec.type === "agent_settled") finishWithFiles();
     },
   };
   remoteSinks.add(sink);
@@ -6948,16 +7160,18 @@ footer{position:relative;border-top:1px solid var(--line);background:var(--panel
 .mode-btn{background:transparent;color:var(--sub);padding:5px 9px;border-radius:8px;font-size:.78rem;line-height:1.2}
 .mode-btn.active{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;font-weight:600}
 .hd-pickers select[hidden]{display:none}
-.group-bar{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap;justify-content:flex-end}
+.group-bar{display:flex;align-items:center;gap:5px;min-width:0;max-width:100%;flex-wrap:nowrap;justify-content:flex-end}
 .group-bar[hidden]{display:none}
-.group-chip-btn{background:var(--panel2);border:1px solid var(--line);color:var(--sub);padding:6px 9px;border-radius:10px;font-size:.78rem;flex-shrink:0}
+.group-chip-btn{background:var(--panel2);border:1px solid var(--line);color:var(--sub);padding:4px 8px;border-radius:9px;font-size:.76rem;flex-shrink:0;min-height:30px;line-height:1.1}
 .group-chip-btn:hover{border-color:var(--accent);color:var(--txt)}
-.group-chips{display:flex;gap:5px;flex-wrap:wrap;min-width:0;justify-content:flex-end}
-.group-chip{display:inline-flex;align-items:center;gap:5px;background:var(--panel2);border:1.5px solid var(--line);border-radius:99px;padding:2px 10px 2px 4px;font-size:.8rem;color:var(--txt);white-space:nowrap;cursor:pointer;min-height:32px;opacity:.72;transition:.15s}
+.group-chips{display:flex;gap:4px;flex-wrap:nowrap;min-width:0;flex:0 1 auto;justify-content:flex-end;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:none;-ms-overflow-style:none;padding:1px 0}
+.group-chips::-webkit-scrollbar{display:none}
+.group-chip{display:inline-flex;align-items:center;gap:4px;background:var(--panel2);border:1.5px solid var(--line);border-radius:99px;padding:1px 8px 1px 3px;font-size:.76rem;color:var(--txt);white-space:nowrap;cursor:pointer;min-height:30px;flex-shrink:0;opacity:.72;transition:.15s}
 .group-chip:hover{opacity:1;border-color:var(--accent)}
 .group-chip.on{opacity:1;border-color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,var(--panel2));font-weight:600;box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 25%,transparent)}
-.group-chip .agent-avatar{width:24px;height:24px;font-size:.72rem}
-.group-chip .gorder-num{font-size:.64rem;color:var(--accent);font-weight:700;margin-left:1px}
+.group-chip .agent-avatar{width:22px;height:22px;font-size:.68rem}
+.group-chip .gorder-num{font-size:.62rem;color:var(--accent);font-weight:700;margin-left:1px}
+.gbtn-label{white-space:nowrap}
 .agent-avatar{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;color:#fff;font-size:.62rem;font-weight:700;flex-shrink:0}
 .group-status{color:var(--sub);font-size:.75rem;margin-bottom:6px}
 .group-status[hidden]{display:none}
@@ -6984,10 +7198,15 @@ footer{position:relative;border-top:1px solid var(--line);background:var(--panel
 .group-opt input{width:18px;height:18px;accent-color:var(--accent);margin:0}
 @media (max-width:700px){
   .hist-modal{padding:8px}
-  .hd-pickers{flex-wrap:wrap}
-  .group-bar{justify-content:flex-start;width:100%}
-  .group-chips{justify-content:flex-start}
-  .group-chip{min-height:36px;font-size:.82rem}
+  .hd-pickers{flex-wrap:wrap;gap:5px}
+  .mode-toggle{padding:1px;border-radius:8px}
+  .mode-btn{padding:4px 8px;font-size:.74rem}
+  .group-bar{justify-content:flex-start;width:100%;gap:4px;flex-wrap:nowrap}
+  .group-chips{justify-content:flex-start;flex:1 1 auto;gap:3px}
+  .group-chip{min-height:30px;font-size:.78rem;padding:1px 8px 1px 3px;gap:4px}
+  .group-chip .agent-avatar{width:22px;height:22px;font-size:.68rem}
+  .gbtn-label{display:none}
+  #groupBtn{width:32px;height:30px;min-height:30px;padding:0;display:inline-grid;place-items:center;font-size:.9rem}
   .group-dialog{max-width:100%;height:calc(100dvh - 16px);max-height:calc(100dvh - 16px);border-radius:14px}
   .group-body{padding:10px 12px}
   .gmember-row{padding:8px;gap:6px}
@@ -7628,7 +7847,7 @@ body {
       <button id="detectBtn" class="icon-btn" type="button" title="重新探测本机智能体" aria-label="重新探测本机智能体">⟳</button>
       <div id="groupBar" class="group-bar" hidden>
         <div id="groupChips" class="group-chips" role="group" aria-label="点击智能体图标选择群聊成员"></div>
-        <button id="groupBtn" class="group-chip-btn" type="button" title="群聊设置（顺序 / 模型 / 发言方式）" aria-label="群聊设置">⚙ 设置</button>
+        <button id="groupBtn" class="group-chip-btn" type="button" title="群聊设置（顺序 / 模型 / 发言方式）" aria-label="群聊设置"><span aria-hidden="true">⚙</span><span class="gbtn-label"> 设置</span></button>
       </div>
     </div>
     <div class="hd-actions">
@@ -10537,9 +10756,10 @@ function applyModeUi() {
   var modeSingle = $("#modeSingle"), modeGroup = $("#modeGroup");
   if (modeSingle) modeSingle.classList.toggle("active", single);
   if (modeGroup) modeGroup.classList.toggle("active", !single);
-  var ag = $("#agent"), md = $("#model"), gb = $("#groupBar");
+  var ag = $("#agent"), md = $("#model"), gb = $("#groupBar"), dt = $("#detectBtn");
   if (ag) ag.hidden = !single;
   if (md) md.hidden = !single;
+  if (dt) dt.hidden = !single;
   if (gb) gb.hidden = single;
   if (single) closeMentionPopup();
   if (!single) updateGroupBar();
