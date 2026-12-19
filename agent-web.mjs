@@ -457,6 +457,8 @@ async function deleteWorkspacePath(body) {
 /* ------------------------- Pi RPC 桥接 ------------------------- */
 
 const sseClients = new Set();
+// 所有 PiBridge 实例（含已切走但仍在后台运行的会话），用于状态判断与退出清理。
+const piBridgeInstances = new Set();
 
 class PiBridge {
   constructor(sessionId) {
@@ -464,9 +466,11 @@ class PiBridge {
     this.pending = new Map();
     this.sessionId = sessionId === undefined ? INITIAL_SESSION_ID || null : sessionId || null;
     this.currentModel = null;
+    this.desiredModel = null;
     this.busy = false;
     this.decoder = null;
     this.buf = "";
+    piBridgeInstances.add(this);
   }
 
   get subscribers() {
@@ -535,7 +539,19 @@ class PiBridge {
 
   onRecord(rec) {
     if (rec.type === "agent_start") this.busy = true;
-    else if (rec.type === "agent_settled") this.busy = false;
+    else if (rec.type === "agent_settled") {
+      this.busy = false;
+      // 运行中切换模型时先记录，等本轮结束后再下发，避免打断正在进行的回合。
+      if (this.desiredModel && this === bridge) {
+        const want = this.desiredModel;
+        this.desiredModel = null;
+        this.send({ type: "set_model", provider: want.provider, modelId: want.id }, 12000)
+          .then((r) => {
+            if (r && r.success) this.currentModel = { provider: want.provider, id: want.id };
+          })
+          .catch(() => {});
+      }
+    }
     if (rec.type === "response" && rec.id && this.pending.has(rec.id)) {
       const p = this.pending.get(rec.id);
       this.pending.delete(rec.id);
@@ -649,10 +665,28 @@ function piBridgeForSession(sessionId) {
   return b;
 }
 function anyPiRunning() {
-  for (const b of piBridges.values()) {
+  for (const b of piBridgeInstances) {
     if (b && b.busy) return true;
   }
-  return !!bridge.busy;
+  return false;
+}
+// 新建 Pi 会话：不打断正在运行的会话，旧会话转入后台继续运行。
+function newPiSession() {
+  const old = bridge;
+  const fresh = new PiBridge(null);
+  bridge = fresh;
+  let detached = false;
+  if (old) {
+    if (old.busy) {
+      detached = true;
+      if (old.sessionId) piBridges.set(old.sessionId, old);
+    } else {
+      old.shutdown();
+      if (old.sessionId && piBridges.get(old.sessionId) === old) piBridges.delete(old.sessionId);
+    }
+  }
+  persistState({ sessionId: null });
+  return { type: "response", command: "new_session", success: true, data: { cancelled: false, detached } };
 }
 
 /* ------------------------- 智能体探测与多智能体切换 ------------------------- */
@@ -969,6 +1003,15 @@ function ensureGenericRuntime(agentId) {
   return agentRuntime[agentId];
 }
 const opencodeContexts = new Map();
+// 已从当前视图切走、但仍在后台运行的上下文（OpenCode / 通用 CLI）。
+const detachedContexts = new Set();
+function detachRuntime(agentId, rt) {
+  if (!rt) return false;
+  if (!(rt.proc || rt.run)) return false;
+  detachedContexts.add(rt);
+  if (rt.__opencodeCtx && rt.sessionId) opencodeContexts.set(rt.sessionId, rt);
+  return true;
+}
 function makeOpenCodeContext(sessionId, history) {
   return {
     proc: null,
@@ -981,6 +1024,9 @@ function makeOpenCodeContext(sessionId, history) {
 function opencodeContextList() {
   const list = Array.from(opencodeContexts.values());
   if (agentRuntime.opencode && !list.includes(agentRuntime.opencode)) list.push(agentRuntime.opencode);
+  for (const rt of detachedContexts) {
+    if (rt && rt.__opencodeCtx && !list.includes(rt)) list.push(rt);
+  }
   return list;
 }
 function anyOpenCodeRunning() {
@@ -1657,12 +1703,32 @@ async function getAgentsPayload(force) {
 }
 function anyAgentRunning() {
   if (anyPiRunning() || anyCodexRunning() || anyOpenCodeRunning()) return true;
+  for (const rt of detachedContexts) {
+    if (rt && (rt.proc || rt.run)) return true;
+  }
   for (const id of Object.keys(agentRuntime)) {
     if (NATIVE_AGENT_ORDER.includes(id)) continue;
     const rt = agentRuntime[id];
     if (rt && (rt.proc || rt.run)) return true;
   }
   return false;
+}
+function runningAgentIds() {
+  const ids = [];
+  if (anyPiRunning()) ids.push("pi");
+  if (anyCodexRunning()) ids.push("codex");
+  if (anyOpenCodeRunning()) ids.push("opencode");
+  for (const id of Object.keys(agentRuntime)) {
+    if (NATIVE_AGENT_ORDER.includes(id)) continue;
+    const rt = agentRuntime[id];
+    if (rt && (rt.proc || rt.run) && !ids.includes(id)) ids.push(id);
+  }
+  for (const rt of detachedContexts) {
+    if (!rt || !(rt.proc || rt.run)) continue;
+    const owner = rt.__genericAgent || null;
+    if (owner && !ids.includes(owner)) ids.push(owner);
+  }
+  return ids;
 }
 async function setAgentSelection(agentId, modelPayload, opts) {
   const data = await detectAgents(false);
@@ -1677,13 +1743,18 @@ async function setAgentSelection(agentId, modelPayload, opts) {
   if (anyAgentRunning() && !(opts && opts.allowRunning)) throw httpError(409, "当前智能体正在运行，请先停止或等待完成");
   if (agentId === "pi") {
     if (!modelEquals(bridge.currentModel, model)) {
-      const rec = await bridge.send(
-        { type: "set_model", provider: model.provider, modelId: model.id },
-        12000
-      );
-      if (!rec || !rec.success) throw httpError(400, "Pi 切换模型失败：" + ((rec && rec.error) || "未知错误"));
+      if (bridge.busy) {
+        // 正在运行：先记下，等本轮 agent_settled 后再切换，不打断当前回合。
+        bridge.desiredModel = { provider: model.provider, id: model.id };
+      } else {
+        const rec = await bridge.send(
+          { type: "set_model", provider: model.provider, modelId: model.id },
+          12000
+        );
+        if (!rec || !rec.success) throw httpError(400, "Pi 切换模型失败：" + ((rec && rec.error) || "未知错误"));
+        bridge.currentModel = { provider: model.provider, id: model.id };
+      }
     }
-    bridge.currentModel = { provider: model.provider, id: model.id };
   }
   selectedAgent = agentId;
   selectedModels[agentId] = { provider: model.provider, id: model.id };
@@ -3510,12 +3581,13 @@ async function abortExternalPrompt(agentId) {
 function newExternalSession(agentId) {
   const rt = agentRuntime[agentId];
   if (!rt) return externalResponse("new_session", false, "不支持的智能体");
-  if (rt.proc || rt.run) return externalResponse("new_session", false, "当前智能体正在运行，请先停止");
+  // 正在运行的会话不打断，转入后台继续；当前视图切换到全新会话，实现多会话并行。
+  const detached = detachRuntime(agentId, rt);
   if (agentId === "opencode") {
-    if (rt.sessionId) opencodeContexts.delete(rt.sessionId);
+    if (rt.sessionId) opencodeContexts.set(rt.sessionId, rt);
     agentRuntime.opencode = makeOpenCodeContext(null, []);
     persistExternalState();
-    return externalResponse("new_session", true, { cancelled: false });
+    return externalResponse("new_session", true, { cancelled: false, detached });
   }
   if (agentId === "codex") {
     agentRuntime.codex = makeCodexContext(null, []);
@@ -3524,7 +3596,7 @@ function newExternalSession(agentId) {
     agentRuntime[agentId] = makeGenericContext(agentId, null, []);
   }
   persistExternalState();
-  return externalResponse("new_session", true, { cancelled: false });
+  return externalResponse("new_session", true, { cancelled: false, detached });
 }
 function externalState(agentId, data) {
   const rt = agentRuntime[agentId];
@@ -4090,8 +4162,14 @@ async function switchPiHistory(id) {
   if (!file) throw httpError(404, "未找到该会话");
   const oldBridge = bridge;
   bridge = piBridgeForSession(id);
+  if (oldBridge && oldBridge !== bridge && oldBridge.desiredModel) {
+    // 运行中切换模型时记录的待应用模型跟随当前会话，避免丢失。
+    if (!bridge.desiredModel) bridge.desiredModel = oldBridge.desiredModel;
+    oldBridge.desiredModel = null;
+  }
   try {
-    if (selectedAgent !== "pi") await setAgentSelection("pi", null, { allowRunning: true });
+    // 先指向目标会话的 bridge，再解析并应用模型，避免把模型设到旧会话。
+    await setAgentSelection("pi", null, { allowRunning: true });
     const st = await bridge.send({ type: "get_state" }, 15000);
     if (!st || !st.success) {
       throw httpError(500, "读取 Pi 会话状态失败：" + ((st && st.error) || "未知错误"));
@@ -4214,10 +4292,19 @@ async function switchHistorySession(agentId, id) {
   if (!rt) throw httpError(400, "不支持的智能体：" + agentId);
   const session = await getArchivedSession(agentId, id);
   if (!session) throw httpError(404, "未找到该会话");
-  if (rt.proc || rt.run) throw httpError(409, agentDisplayName(agentId) + " 正在运行，请等待完成后再切换");
   if (selectedAgent !== agentId) await setAgentSelection(agentId, null, { allowRunning: true });
-  rt.sessionId = id;
-  rt.history = session.messages || [];
+  if (rt.proc || rt.run) {
+    // 旧会话在后台继续运行，当前视图切到目标会话。
+    detachRuntime(agentId, rt);
+    const messages = session.messages || [];
+    agentRuntime[agentId] =
+      agentId === "opencode" ? makeOpenCodeContext(id, messages)
+      : agentId === "codex" ? makeCodexContext(id, messages)
+      : makeGenericContext(agentId, id, messages);
+  } else {
+    rt.sessionId = id;
+    rt.history = session.messages || [];
+  }
   persistExternalState();
   return { ok: true, agent: agentId, id, currentAgent: selectedAgent };
 }
@@ -4350,6 +4437,7 @@ const server = http.createServer(async (req, res) => {
         sessionId: bridge.sessionId,
         subscribers: bridge.subscribers.size,
         agent: selectedAgent,
+        runningAgents: runningAgentIds(),
       });
     }
 
@@ -4415,7 +4503,7 @@ const server = http.createServer(async (req, res) => {
       if (!body || typeof body !== "object" || !body.agent) {
         return sendJson(res, 400, { error: "缺少 agent 字段" });
       }
-      const picked = await setAgentSelection(String(body.agent), body.model || null);
+      const picked = await setAgentSelection(String(body.agent), body.model || null, { allowRunning: true });
       return sendJson(res, 200, {
         ok: true,
         currentAgent: selectedAgent,
@@ -4436,6 +4524,9 @@ const server = http.createServer(async (req, res) => {
       }
       if (selectedAgent !== "pi") {
         return sendJson(res, 200, await handleExternalCommand(selectedAgent, body));
+      }
+      if (body.type === "new_session") {
+        return sendJson(res, 200, newPiSession());
       }
       if (body.type === "extension_ui_response") {
         const ok = bridge.sendNoWait(body);
@@ -6789,7 +6880,7 @@ async function sendPrompt() {
   var text = input.value.trim();
   if (!text) return;
   if (isRunning && currentAgent !== "pi") {
-    toast(currentAgentName() + " 正在运行，请等待完成或先停止", "info");
+    toast(currentAgentName() + " 正在运行：可点击「新建会话」开启并行会话，或先停止当前回合", "info");
     return;
   }
   var cmd = { type: "prompt", message: text };
@@ -6840,6 +6931,7 @@ $("#stop").addEventListener("click", async function () {
 });
 $("#agent").addEventListener("change", async function () {
   var agentId = this.value;
+  var wasRunning = isRunning && currentAgent !== agentId;
   var sel = this;
   var modelSel = $("#model");
   sel.disabled = true;
@@ -6862,7 +6954,8 @@ $("#agent").addEventListener("change", async function () {
     await loadHistory();
     toast(
       "已切换智能体：" + currentAgentName() +
-        ((currentAgentModel && currentAgentModel.id) ? " · " + currentAgentModel.id : ""),
+        ((currentAgentModel && currentAgentModel.id) ? " · " + currentAgentModel.id : "") +
+        (wasRunning ? "（原会话在后台继续运行）" : ""),
       "ok"
     );
   } catch (e) {
@@ -6927,7 +7020,7 @@ $("#newBtn").addEventListener("click", async function () {
     updateQueue({ steering: [], followUp: [] });
     await refreshState();
     await loadHistory();
-    toast("已新建会话", "ok");
+    toast("已新建会话" + (res.data && res.data.detached ? "，原会话在后台继续运行" : ""), "ok");
   } else {
     toast("新建失败：" + ((res && res.error) || "已取消"), "error");
   }
@@ -7856,9 +7949,7 @@ server.listen(PORT, HOST, () => {
 });
 
 function shutdown() {
-  const allPiBridges = new Set(piBridges.values());
-  allPiBridges.add(bridge);
-  for (const b of allPiBridges) b.shutdown();
+  for (const b of piBridgeInstances) b.shutdown();
   for (const opencodeRt of opencodeContextList()) {
     if (opencodeRt && opencodeRt.run) {
       opencodeRt.aborted = true;
@@ -7898,6 +7989,12 @@ function shutdown() {
     if (NATIVE_AGENT_ORDER.includes(id)) continue;
     const rt = agentRuntime[id];
     if (!rt || !rt.proc) continue;
+    rt.aborted = true;
+    killProcessTree(rt.proc);
+  }
+  // 后台并行的通用 CLI 会话
+  for (const rt of detachedContexts) {
+    if (!rt || !rt.proc || rt.__opencodeCtx || rt.__codexCtx) continue;
     rt.aborted = true;
     killProcessTree(rt.proc);
   }
