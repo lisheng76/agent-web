@@ -1,10 +1,10 @@
 # agent-web
 
-![version](https://img.shields.io/badge/version-v2.1.0-blue)
+![version](https://img.shields.io/badge/version-v2.2.0-blue)
 
-**单文件、零第三方依赖的多智能体网页控制台**：用浏览器访问本机或局域网里的 Pi、Codex、OpenCode、Claude Code 等任意 CLI 智能体，自动发现、自动连接，同时提供工作区文件管理和网页预览；支持多用户网关（进程级隔离）、多智能体群聊与远程生成文件回传渲染。
+**单文件、零第三方依赖的多智能体网页控制台**：用浏览器访问本机或局域网里的 Pi、Codex、OpenCode、Claude Code、WorkBuddy Code 等任意 CLI 智能体，自动发现、自动连接，同时提供工作区文件管理和网页预览；支持多用户网关（进程级隔离）、多智能体群聊与远程生成文件回传渲染。
 
-> 当前版本：**v2.1.0**（远程智能体文件回传与对话内渲染、@ 全部智能体、群聊渲染统一、紧凑单行工具栏，详见 [CHANGELOG.md](CHANGELOG.md)）
+> 当前版本：**v2.2.0**（内置 WorkBuddy Code CLI 自动识别与调用、Claude 兼容适配器、会话续接与历史发现，详见 [CHANGELOG.md](CHANGELOG.md)）
 
 > 原名 `pi-web`，现更名为 **agent-web**。旧的 `PI_WEB_*` 环境变量、`~/.pi-web-state.json` 状态文件和 `x-pi-token` 请求头仍然兼容（详见[环境变量](#环境变量)）。
 >
@@ -12,7 +12,7 @@
 
 ## 功能特性
 
-- **任意智能体自动侦测连接**：启动时与运行期间持续扫描 `PATH` 与自定义配置，发现 Pi、Codex、OpenCode、Claude Code、Gemini CLI、Aider、Qwen Code、Cursor Agent 等已安装 CLI 后自动接入，新装或卸载无需重启；运行期间变化通过 SSE 实时同步到网页。
+- **任意智能体自动侦测连接**：启动时与运行期间持续扫描 `PATH` 与自定义配置，发现 Pi、Codex、OpenCode、Claude Code、WorkBuddy Code（`codebuddy`）、Gemini CLI、Aider、Qwen Code、Cursor Agent 等已安装 CLI 后自动接入，新装或卸载无需重启；运行期间变化通过 SSE 实时同步到网页。
 - **通用 CLI 适配器**：任意智能体 CLI 都可以在 `~/.agent-web-agents.json` 或环境变量中声明命令、参数、提示词传入方式、输出格式（纯文本 / NDJSON 流）后直接使用，无需改代码。
 - **真正的流式输出**：文本、思考过程、工具调用都实时推送，所有支持的智能体均为逐字流式；接入约定见[接入新智能体](#接入新智能体)。
 - **历史会话**：可查看所有已接入智能体的历史会话列表，点击标题即可切换并继续对话；运行中也可切换，原会话在后台继续运行，多个会话可同时运行。
@@ -45,6 +45,7 @@
 | Codex | `codex app-server --stdio`（JSON-RPC） | ✅ `item/agentMessage/delta` 等增量通知 | ✅ `$CODEX_HOME/sessions/` | 旧版不支持 app-server 时自动回退 `codex exec --json`（整段输出） |
 | OpenCode | 本地 `opencode serve` SSE 事件流 | ✅ 文本、思考、工具状态实时 | ✅ 本地服务会话列表 | 旧版（V1）回退 `opencode run --format json` |
 | Claude Code | `claude -p --output-format stream-json --verbose` | ✅ 文本、思考增量实时 | 通用会话存档 | 自动检测 `--include-partial-messages`，支持 `--resume` 多轮续接 |
+| WorkBuddy Code | `codebuddy -p --output-format stream-json --verbose --dangerously-skip-permissions`（腾讯 CodeBuddy CLI，`@tencent-ai/codebuddy-code`） | ✅ 文本、思考增量实时（Claude 兼容 stream-json） | ✅ `~/.workbuddy/projects/`、`~/.codebuddy/projects/`（支持 `WORKBUDDY_CONFIG_DIR` / `CODEBUDDY_CONFIG_DIR`） | 内置 `workbuddy` 规格，按 PATH 自动发现 `codebuddy`；支持 `--model`、`--session-id` / `--resume` 多轮续接；需先在本机完成一次 `codebuddy` 登录 |
 | Gemini CLI / Aider / Qwen Code / Cursor Agent | 内置 CLI 参数模板，按 PATH 自动发现 | ✅ 文本实时（逐块输出） | 通用会话存档 | 具体参数见 `KNOWN_AGENT_SPECS`，可在配置文件中覆盖 |
 | 任意自定义 CLI 智能体 | 配置文件 / `AGENT_WEB_AGENTS` 声明 | 纯文本或 NDJSON 流 | 通用会话存档 | 支持 `prompt_via`、`input_format`、`continue_args`、`env`、`timeout_seconds` |
 
@@ -338,15 +339,17 @@ AI 回复、历史消息和 Markdown 文件预览共用同一套富文本渲染�
 | `timeout_seconds` | 单次执行超时秒数，默认 `600`，最大 `3600` |
 | `disabled` | 设为 `true` 可隐藏内置自动发现项或禁用一个配置项 |
 | `probe_version` | 设为 `true` 时探测阶段额外执行 `--version` 并展示版本号 |
+| `adapter` | 设为 `"claude"` 时使用 Claude Code 兼容的 `-p --output-format stream-json --verbose` 参数与流式事件解析（WorkBuddy Code 等同类 CLI 可用） |
+| `skip_permissions` | 设为 `true` 时在 Claude 兼容模式下追加 `--dangerously-skip-permissions`（内置 WorkBuddy Code 已默认启用） |
 | `history` | 可选原生日志位置：`{ "paths": ["~/.my-agent/sessions"], "format": "auto" }`；`format` 可为 `auto` / `gemini` / `claude`，`paths` 可以是 CLI 根目录、`projects` 目录、`chats` 目录或单个项目目录 |
 
-内置自动发现目录包括 `claude`、`gemini`、`aider`、`qwen`、`cursor-agent`（以及原生适配器 `pi` / `codex` / `opencode`）。同名自定义配置会覆盖内置项。NDJSON 解析兼容 Claude Code `stream_event` / `assistant` / `result`、Gemini CLI、Codex `item.completed`、OpenAI 兼容 `choices[].delta` 以及常见 `delta` / `text` 事件。
+内置自动发现目录包括 `claude`、`workbuddy`（WorkBuddy Code / 腾讯 CodeBuddy CLI，命令 `codebuddy`）、`gemini`、`aider`、`qwen`、`cursor-agent`（以及原生适配器 `pi` / `codex` / `opencode`）。同名自定义配置会覆盖内置项。NDJSON 解析兼容 Claude Code `stream_event` / `assistant` / `result`、Gemini CLI、Codex `item.completed`、OpenAI 兼容 `choices[].delta` 以及常见 `delta` / `text` 事件。
 
 Gemini CLI 运行参数已带 `--session-id {{session_id}}`（首次）与 `--resume {{session_id}}`（续接），因此网页里新建/继续的 Gemini 会话会直接写入 Gemini 自己的会话目录。
 
 ### 历史会话的自动接入规则
 
-1. **内置专用读取器**：Pi、Codex、OpenCode、Gemini CLI、Claude Code 直接从各自的原生会话存储读取（按当前工作区过滤），并支持切换续聊。
+1. **内置专用读取器**：Pi、Codex、OpenCode、Gemini CLI、Claude Code、WorkBuddy Code 直接从各自的原生会话存储读取（按当前工作区过滤），并支持切换续聊；WorkBuddy Code 读取 `~/.workbuddy/projects/` 与 `~/.codebuddy/projects/`（可用 `WORKBUDDY_CONFIG_DIR` / `CODEBUDDY_CONFIG_DIR` 覆盖）。
 2. **任意新智能体的原生历史**：对所有通用 CLI 智能体，自动探测以下位置并按内容格式识别：`~/.<id>`、`~/.<命令名>`、`~/.config/<id>`、`~/.config/<命令名>`，以及配置中的 `history.paths`；识别 Gemini 风格（含 `tmp/*/chats` 或 `chats/*.jsonl`）与 Claude 风格（含 `projects/*/*.jsonl`）目录。
 3. **通用会话存档兜底**：所有经由 agent-web 运行的会话都会写入 `~/.agent-web-history/<agent>/<id>.json`；CLI 未返回会话 ID 的文本型 CLI 会获得 `web-<uuid>` 本地会话 ID，同样可列入历史、查看消息并切换。
 4. **去重**：同一智能体同一会话 ID 同时存在于原生历史与存档时，优先展示原生记录。

@@ -12,6 +12,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FAKE_AGENT = path.join(ROOT, "test", "fake-agent.mjs");
 const FAKE_FAIL = path.join(ROOT, "test", "fake-fail.mjs");
 const FAKE_FILE_AGENT = path.join(ROOT, "test", "fake-file-agent.mjs");
+const FAKE_WORKBUDDY = path.join(ROOT, "test", "fake-workbuddy.mjs");
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix || "agent-web-test-"));
@@ -833,5 +834,108 @@ test("群聊：顺序/并行发言、共享上下文、@定向、失败继续与
   assert.match(assistantText([r.json.data.messages[1]]), /未选中也能回答/);
   const membersAfter = await api(server.base, token, "/api/groups");
   assert.deepEqual(membersAfter.json.members.map((m) => m.agentId), ["fakecli"], "临时 @ 不应改变已保存的群聊成员");
+  await sse.close();
+});
+
+/* ============================ 5. WorkBuddy Code CLI ============================ */
+
+test("WorkBuddy Code CLI：内置识别、Claude 兼容流式调用、会话续接与历史发现", async (t) => {
+  const tmp = tmpDir("agent-web-workbuddy-");
+  const ws = path.join(tmp, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const wbHome = path.join(tmp, "workbuddy-home");
+  const logFile = path.join(tmp, "wb-log.jsonl");
+  if (process.platform === "win32") {
+    fs.writeFileSync(
+      path.join(binDir, "codebuddy.cmd"),
+      `@echo off\r\n"${process.execPath}" "${FAKE_WORKBUDDY}" %*\r\n`
+    );
+  } else {
+    const shim = path.join(binDir, "codebuddy");
+    fs.writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_WORKBUDDY}" "$@"\n`, { mode: 0o755 });
+  }
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") || "PATH";
+  const env = {
+    AGENT_WEB_CWD: ws,
+    AGENT_WEB_TOKEN: "wb-token",
+    AGENT_WEB_STATE: path.join(tmp, "state.json"),
+    AGENT_WEB_HISTORY_DIR: path.join(tmp, "history"),
+    AGENT_WEB_SCAN_MS: "0",
+    AGENT_WEB_MDNS: "0",
+    WORKBUDDY_CONFIG_DIR: wbHome,
+    FAKE_WB_LOG: logFile,
+  };
+  env[pathKey] = binDir + path.delimiter + (process.env[pathKey] || "");
+  const token = "wb-token";
+  const server = await startProcess("agent-web.mjs", env);
+  t.after(() => {
+    server.stop();
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  // 自动探测：内置 WorkBuddy Code（命令 codebuddy）
+  const agentsRes = await api(server.base, token, "/api/agents?refresh=1");
+  assert.equal(agentsRes.status, 200, agentsRes.text);
+  const wb = (agentsRes.json.agents || []).find((a) => a.id === "workbuddy");
+  assert.ok(wb, "应自动探测到内置 WorkBuddy Code: " + JSON.stringify((agentsRes.json.agents || []).map((a) => a.id)));
+  assert.equal(wb.name, "WorkBuddy Code");
+  assert.equal(wb.available, true);
+  assert.match(wb.bin || "", /codebuddy(\.cmd)?$/i);
+  assert.ok(Array.isArray(wb.models) && wb.models.some((m) => m.id === "default"));
+  assert.match(wb.version || "", /WorkBuddy Code CLI/);
+
+  const pick = await api(server.base, token, "/api/agent", { method: "POST", body: { agent: "workbuddy" } });
+  assert.equal(pick.status, 200, pick.text);
+  assert.equal(pick.json.ok, true);
+
+  const sse = await openSse(server.base, token);
+  const p1 = await api(server.base, token, "/api/command", { method: "POST", body: { type: "prompt", message: "hello-workbuddy" } });
+  assert.equal(p1.status, 200, p1.text);
+  assert.equal(p1.json.success, true, JSON.stringify(p1.json));
+  await sse.waitFor((m) => m.kind === "pi" && m.record && m.record.type === "agent_settled", 12000);
+  const msgs1 = await waitFor(async () => {
+    const list = await getMessages(server.base, token);
+    return assistantText(list).includes("WORKBUDDY_REPLY:hello-workbuddy") ? list : null;
+  }, 8000);
+  assert.match(assistantText(msgs1), /WORKBUDDY_REPLY:hello-workbuddy/);
+
+  const logLines = () => fs.readFileSync(logFile, "utf8").trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+  const first = logLines()[0];
+  assert.ok(first, "fake codebuddy 应被调用");
+  assert.equal(first.prompt, "hello-workbuddy");
+  assert.ok(first.args.includes("-p"));
+  assert.ok(first.args.includes("--output-format") && first.args.includes("stream-json"));
+  assert.ok(first.args.includes("--verbose"));
+  assert.ok(first.args.includes("--dangerously-skip-permissions"));
+  assert.ok(first.args.includes("--include-partial-messages"));
+  const sidIdx = first.args.indexOf("--session-id");
+  assert.ok(sidIdx >= 0 && first.args[sidIdx + 1], "首次调用应带 --session-id: " + JSON.stringify(first.args));
+  const sessionId = first.args[sidIdx + 1];
+
+  // 同一会话第二次调用：使用 --resume 续接
+  const beforeSecond = sse.events.length;
+  const p2 = await api(server.base, token, "/api/command", { method: "POST", body: { type: "prompt", message: "second-workbuddy" } });
+  assert.equal(p2.json.success, true, JSON.stringify(p2.json));
+  await sse.waitFor((m) => m.kind === "pi" && m.record && m.record.type === "agent_settled" && sse.events.indexOf(m) >= beforeSecond, 12000);
+  const lines = logLines();
+  assert.equal(lines.length, 2, "应有两次调用日志");
+  const second = lines[1];
+  const rIdx = second.args.indexOf("--resume");
+  assert.ok(rIdx >= 0 && second.args[rIdx + 1] === sessionId, "第二次调用应以 --resume 续接同一会话: " + JSON.stringify(second.args));
+  assert.ok(!second.args.includes("--session-id"));
+
+  // 历史会话：从 WorkBuddy 配置目录（~/.workbuddy/projects/<encoded-cwd>/*.jsonl）自动发现
+  const hist = await waitFor(async () => {
+    const r = await api(server.base, token, "/api/history/sessions");
+    if (r.status !== 200) return null;
+    const hit = (r.json.sessions || []).find((s) => s.agent === "workbuddy" && s.id === sessionId);
+    return hit ? r : null;
+  }, 8000);
+  assert.ok(hist, "历史列表应包含 WorkBuddy 原生会话");
+  const detail = await api(server.base, token, "/api/history/session?agent=workbuddy&id=" + encodeURIComponent(sessionId));
+  assert.equal(detail.status, 200, detail.text);
+  assert.match(assistantText(detail.json.session.messages || []), /WORKBUDDY_REPLY:hello-workbuddy/);
   await sse.close();
 });

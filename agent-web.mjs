@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// agent-web.mjs —— 单文件、零依赖的多智能体网页控制台（v2.1.0）
+// agent-web.mjs —— 单文件、零依赖的多智能体网页控制台（v2.2.0）
 // 用法:
 //   node agent-web.mjs
 //   浏览器打开 http://127.0.0.1:8090
@@ -857,6 +857,24 @@ const KNOWN_AGENT_SPECS = [
     source: "自动发现",
     timeoutSeconds: 600,
   },
+  {
+    id: "workbuddy",
+    name: "WorkBuddy Code",
+    command: "codebuddy",
+    adapter: "claude",
+    kind: "cli",
+    source: "自动发现",
+    description: "WorkBuddy Code（腾讯 CodeBuddy CLI，命令 codebuddy，兼容 Claude Code 流式协议）",
+    promptVia: "stdin",
+    inputFormat: "stream-json",
+    skipPermissions: true,
+    probeVersion: true,
+    models: [
+      { id: "default", label: "默认模型", default: true },
+      { id: "auto", label: "Auto" },
+    ],
+    timeoutSeconds: 600,
+  },
 ];
 
 const AGENT_CONFIG_FILES = (function () {
@@ -1019,6 +1037,11 @@ function normalizeAgentSpec(raw, source) {
     name,
     command,
     args,
+    adapter: String(raw.adapter || "").toLowerCase() === "claude" ? "claude" : "",
+    skipPermissions:
+      raw.skip_permissions === true ||
+      raw.skipPermissions === true ||
+      raw.dangerously_skip_permissions === true,
     continueArgs,
     promptVia,
     inputFormat,
@@ -1670,7 +1693,7 @@ async function probeGenericModels(bin, spec) {
   if (spec.adapter === "claude") {
     const helpRes = await execCapture(bin, ["--help"], { timeout: 8000 });
     const helpText = String(helpRes.out || "") + "\n" + String(helpRes.err || "");
-    genericFeatureFlags.set("claude", {
+    genericFeatureFlags.set(spec.id, {
       includePartial: helpText.includes("--include-partial-messages"),
       sessionId: !helpText.trim() || helpText.includes("--session-id"),
       resume: !helpText.trim() || helpText.includes("--resume"),
@@ -3255,9 +3278,10 @@ function renderAgentArgs(template, vars) {
   );
 }
 function genericArgsFor(agentId, spec, rt, text, model, useContinue) {
-  if (spec.adapter === "claude" && spec.id === "claude") {
-    const flags = genericFeatureFlags.get("claude") || { includePartial: false, sessionId: true, resume: true };
+  if (spec.adapter === "claude") {
+    const flags = genericFeatureFlags.get(spec.id) || genericFeatureFlags.get("claude") || { includePartial: false, sessionId: true, resume: true };
     const args = ["-p", "--output-format", "stream-json", "--verbose"];
+    if (spec.skipPermissions) args.push("--dangerously-skip-permissions");
     if (flags.includePartial) args.push("--include-partial-messages");
     if (model && model.id && model.id !== "default") args.push("--model", model.id);
     if (useContinue && flags.resume && rt.sessionId) args.push("--resume", rt.sessionId);
@@ -5126,6 +5150,12 @@ function claudeRootsForAgent(agentId) {
       if (process.env[name]) roots.push(path.resolve(expandHomePath(process.env[name])));
     }
     roots.push(path.join(os.homedir(), ".claude"));
+  } else if (agentId === "workbuddy") {
+    for (const name of ["WORKBUDDY_CONFIG_DIR", "WORKBUDDY_HOME", "CODEBUDDY_CONFIG_DIR", "CODEBUDDY_HOME"]) {
+      if (process.env[name]) roots.push(path.resolve(expandHomePath(process.env[name])));
+    }
+    roots.push(path.join(os.homedir(), ".workbuddy"));
+    roots.push(path.join(os.homedir(), ".codebuddy"));
   } else {
     roots.push(path.join(os.homedir(), "." + agentId));
   }
@@ -5391,7 +5421,9 @@ async function collectGenericNativeSessions(agentId) {
   if (cached && now - cached.at < NATIVE_HISTORY_TTL_MS) return cached.recs;
   const spec = GENERIC_SPECS.get(agentId);
   const roots = new Set(genericHistoryRootsFor(agentId));
-  if (agentId === "claude") for (const r of claudeRootsForAgent("claude")) roots.add(r);
+  if (agentId === "claude" || agentId === "workbuddy" || (spec && spec.adapter === "claude")) {
+    for (const r of claudeRootsForAgent(agentId)) roots.add(r);
+  }
   for (const r of geminiRootsForAgent(agentId)) roots.add(r);
   const explicitFmt = (spec && spec.history && spec.history.format) || "auto";
   const out = [];
@@ -9029,6 +9061,7 @@ function histAgentName(id) {
   if (id === "opencode") return "OpenCode";
   if (id === "codex") return "Codex";
   if (id === "claude") return "Claude Code";
+  if (id === "workbuddy") return "WorkBuddy Code";
   if (id === "gemini") return "Gemini CLI";
   if (id === "qwen") return "Qwen Code";
   if (id === "aider") return "Aider";

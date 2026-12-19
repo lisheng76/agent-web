@@ -1,5 +1,17 @@
 # 更新日志
 
+## v2.2.0（2026-12-20）
+
+### 新增
+- 内置 **WorkBuddy Code CLI**（腾讯 CodeBuddy CLI，命令 `codebuddy`，npm 包 `@tencent-ai/codebuddy-code`）自动识别与调用：
+  - 新增内置规格 `workbuddy`（名称 WorkBuddy Code），自动探测 PATH 中的 `codebuddy` / `codebuddy.cmd`，`--version` 展示版本；
+  - 复用 Claude 兼容适配器：`-p --output-format stream-json --verbose --dangerously-skip-permissions`，探测 `--include-partial-messages` 开启逐字流式，支持 `--model`、`--session-id` 首次会话与 `--resume` 多轮续接；
+  - 历史会话自动发现 `~/.workbuddy/projects/<encoded-cwd>/*.jsonl` 与 `~/.codebuddy/projects/...`（支持 `WORKBUDDY_CONFIG_DIR` / `WORKBUDDY_HOME` / `CODEBUDDY_CONFIG_DIR` / `CODEBUDDY_HOME`）；
+  - 通用配置新增 `adapter: "claude"` 与 `skip_permissions: true` 字段（自定义配置保留 adapter 字段），流式能力探测按智能体 ID 独立缓存；
+  - 前端历史列表显示名 `WorkBuddy Code`；已实测自动识别、流式调用（含中文 UTF-8）、`--resume` 续接与历史读取；
+  - 新增 `test/fake-workbuddy.mjs` 及集成测试覆盖自动识别、流式调用、参数校验、`--resume` 续接与历史发现。
+- README 支持智能体表格、自动发现列表与配置字段说明同步补充 WorkBuddy Code。
+
 ## v2.1.0（2026-12-19）
 
 ### 新增
