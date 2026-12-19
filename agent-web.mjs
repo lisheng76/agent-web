@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// agent-web.mjs —— 单文件、零依赖的多智能体网页控制台
+// agent-web.mjs —— 单文件、零依赖的多智能体网页控制台（v2.0.0）
 // 用法:
 //   node agent-web.mjs
 //   浏览器打开 http://127.0.0.1:8090
@@ -10,7 +10,7 @@ import http from "node:http";
 import dgram from "node:dgram";
 import net from "node:net";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual, createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -51,7 +51,17 @@ function envFlag(name, def) {
 const PORT = Number(process.env.PORT || 8090);
 const HOST = process.env.HOST || "127.0.0.1";
 const TOKEN = envVar("TOKEN");
+const TOKEN_HASH = String(process.env.AGENT_WEB_TOKEN_HASH || process.env.PI_WEB_TOKEN_HASH || "").trim();
 const CWD = envVar("CWD") || process.cwd();
+// 多用户网关会以 worker 模式启动本文件：只监听回环地址的随机端口，通过 IPC 上报端口。
+const IS_WORKER = process.env.AGENT_WEB_WORKER === "1" || envFlag("WORKER", false);
+const USER_ID = process.env.AGENT_WEB_USER_ID || "local";
+const USER_NAME = process.env.AGENT_WEB_USER_NAME || "本机用户";
+const MAX_CONCURRENT_PROMPTS = (function () {
+  const n = Number(envVar("MAX_CONCURRENT") || 4);
+  if (!Number.isFinite(n) || n <= 0) return 4;
+  return Math.max(1, Math.min(64, Math.floor(n)));
+})();
 const PI_BIN = process.env.PI_BIN || "pi";
 const EXTRA_ARGS = envVar("ARGS").trim().split(/\s+/).filter(Boolean);
 const STATE_FILE = (function () {
@@ -81,7 +91,7 @@ function persistState(patch) {
   }
 }
 const INITIAL_SESSION_ID = process.env.PI_SESSION_ID || savedState.sessionId || "";
-const PREVIEW_KEY = TOKEN ? randomUUID().replace(/-/g, "") : "";
+const PREVIEW_KEY = TOKEN || TOKEN_HASH ? randomUUID().replace(/-/g, "") : "";
 
 /* ------------------------- 工作区文件服务 ------------------------- */
 
@@ -133,8 +143,21 @@ function httpError(status, message) {
   return err;
 }
 
+// Windows/macOS 文件系统大小写不敏感：realpath 与 realpathSync 可能返回不同大小写，
+// 必须归一化后再比较，否则会误判“路径超出工作区”或漏掉越界检查。
+const FS_CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
+function fsPathKey(p) {
+  let s = path.resolve(String(p == null ? "" : p));
+  if (FS_CASE_INSENSITIVE) s = s.toLowerCase();
+  return s.replace(/[\\/]+$/, "");
+}
+function sameFsPath(a, b) {
+  return fsPathKey(a) === fsPathKey(b);
+}
 function insideWorkspace(abs) {
-  return abs === WORKSPACE_REAL || abs.startsWith(WORKSPACE_REAL + path.sep);
+  const root = fsPathKey(WORKSPACE_REAL);
+  const target = fsPathKey(abs);
+  return target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 }
 
 function toRelPath(abs) {
@@ -163,7 +186,7 @@ async function resolveExisting(rel) {
 
 async function resolveForCreate(rel) {
   const abs = resolveUserPath(rel);
-  if (abs === WORKSPACE_REAL) throw httpError(403, "不能操作工作区根目录");
+  if (sameFsPath(abs, WORKSPACE_REAL)) throw httpError(403, "不能操作工作区根目录");
   const parent = path.dirname(abs);
   let realParent;
   try {
@@ -173,7 +196,7 @@ async function resolveForCreate(rel) {
   }
   if (!insideWorkspace(realParent)) throw httpError(403, "路径超出工作区");
   const full = path.join(realParent, path.basename(abs));
-  if (!insideWorkspace(full) || full === WORKSPACE_REAL) throw httpError(403, "路径超出工作区");
+  if (!insideWorkspace(full) || sameFsPath(full, WORKSPACE_REAL)) throw httpError(403, "路径超出工作区");
   return full;
 }
 
@@ -182,7 +205,7 @@ function mimeForFile(name) {
 }
 
 function previewCookieOk(req) {
-  if (!TOKEN) return true;
+  if (!TOKEN && !TOKEN_HASH) return true;
   const raw = String(req.headers.cookie || "");
   return raw.split(";").some((part) => part.trim() === "pi_preview=" + PREVIEW_KEY);
 }
@@ -316,7 +339,7 @@ async function servePreviewFile(req, res, rel) {
     headers["Content-Security-Policy"] =
       "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock";
   }
-  if (TOKEN && PREVIEW_KEY) {
+  if ((TOKEN || TOKEN_HASH) && PREVIEW_KEY) {
     headers["Set-Cookie"] = "pi_preview=" + PREVIEW_KEY + "; Path=/; HttpOnly; SameSite=Lax";
   }
   res.writeHead(200, headers);
@@ -449,7 +472,7 @@ async function deleteWorkspacePath(body) {
   const rel = body.path;
   if (typeof rel !== "string" || !rel.trim()) throw httpError(400, "缺少路径");
   const target = await resolveExisting(rel);
-  if (target === WORKSPACE_REAL) throw httpError(403, "不能删除工作区根目录");
+  if (sameFsPath(target, WORKSPACE_REAL)) throw httpError(403, "不能删除工作区根目录");
   await fsp.rm(target, { recursive: true, force: false });
   return { ok: true, path: toRelPath(target) };
 }
@@ -457,6 +480,8 @@ async function deleteWorkspacePath(body) {
 /* ------------------------- Pi RPC 桥接 ------------------------- */
 
 const sseClients = new Set();
+// 远程智能体协议（/api/remote/prompt）的临时记录接收器：{ agent, sessionId, write(rec) }
+const remoteSinks = new Set();
 // 所有 PiBridge 实例（含已切走但仍在后台运行的会话），用于状态判断与退出清理。
 const piBridgeInstances = new Set();
 
@@ -572,6 +597,22 @@ class PiBridge {
         this.send({ type: "get_state" }).catch(() => {});
       }
       p.resolve(rec);
+    }
+    if (remoteSinks.size) {
+      for (const sink of remoteSinks) {
+        if (sink.agent !== "pi") continue;
+        if (sink.sessionId && this.sessionId && sink.sessionId !== this.sessionId) continue;
+        try { sink.write(rec); } catch { /* ignore */ }
+      }
+    }
+    if (this.__group) {
+      // 群聊成员使用独立的 PiBridge：事件包装成群聊事件并交给编排器，不进入单聊视图。
+      const g = this.__group;
+      if (typeof g.onRecord === "function") {
+        try { g.onRecord(rec); } catch { /* ignore */ }
+      }
+      broadcastGroupRecord(g, rec);
+      return;
     }
     if (selectedAgent === "pi" && this === bridge) this.broadcast({ kind: "pi", record: rec });
   }
@@ -816,6 +857,30 @@ const AGENT_CONFIG_FILES = (function () {
   return Array.from(new Set(out));
 })();
 
+// 智能体管理界面写入的文件：显式 AGENT_WEB_AGENTS_FILE 优先，否则写入当前工作区。
+function agentConfigWritePath() {
+  const explicit = envVar("AGENTS_FILE");
+  if (explicit) return path.resolve(CWD, explicit);
+  return path.join(CWD, ".agent-web-agents.json");
+}
+function readAgentConfigRaw() {
+  try {
+    const data = JSON.parse(fs.readFileSync(agentConfigWritePath(), "utf8"));
+    if (Array.isArray(data)) return data;
+    if (data && Array.isArray(data.agents)) return data.agents;
+  } catch {
+    /* 文件不存在或格式无效时按空列表处理 */
+  }
+  return [];
+}
+function writeAgentConfigRaw(list) {
+  const file = agentConfigWritePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + ".tmp-" + process.pid + "-" + Date.now();
+  fs.writeFileSync(tmp, JSON.stringify(list, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
 function parseAgentList(raw) {
   if (!raw) return [];
   let data = raw;
@@ -881,8 +946,13 @@ function normalizeAgentSpec(raw, source) {
   if (!id || /^(__proto__|constructor|prototype)$/.test(id)) return null;
   if (NATIVE_AGENT_ORDER.includes(id)) return null; // 原生适配器优先，不允许被通用配置覆盖
   if (!name) name = id;
-  const command = String(raw.command || raw.cmd || raw.bin || id).trim();
+  const remoteKind =
+    raw.kind === "remote" || raw.remote === true || raw.type === "remote" ||
+    !!(raw.url || raw.base_url || raw.baseUrl);
+  const url = String(raw.url || raw.base_url || raw.baseUrl || "").trim().replace(/\/+$/, "");
+  const command = String(raw.command || raw.cmd || raw.bin || (remoteKind ? url : id)).trim();
   if (!command) return null;
+  if (remoteKind && !url) return null;
   const args = Array.isArray(raw.args)
     ? raw.args.map((x) => String(x))
     : typeof raw.args === "string"
@@ -920,6 +990,9 @@ function normalizeAgentSpec(raw, source) {
       }
     }
   }
+  if (remoteKind && raw.model && !models.some((m) => m.id === String(raw.model))) {
+    models.push({ id: String(raw.model), label: String(raw.model) });
+  }
   if (!models.length) models.push({ id: "default", label: "默认", default: true });
   const wantedDefault = String(raw.default_model || raw.defaultModel || "");
   const defaultEntry = models.find((m) => m.default) || models.find((m) => m.id === wantedDefault) || models[0];
@@ -942,7 +1015,12 @@ function normalizeAgentSpec(raw, source) {
     defaultModelId: defaultEntry.id,
     modelArgs,
     timeoutSeconds,
-    kind: "cli",
+    kind: remoteKind ? "remote" : "cli",
+    url,
+    protocol: String(raw.protocol || "agent-web").toLowerCase() === "openai" ? "openai" : "agent-web",
+    token: String(raw.token || raw.api_key || raw.apiKey || ""),
+    remoteAgent: String(raw.remote_agent || raw.remoteAgent || raw.agent || ""),
+    model: String(raw.model || ""),
     source: source || "自定义配置",
     description: String(raw.description || raw.desc || ""),
     disabled: !!raw.disabled || raw.enabled === false,
@@ -1039,7 +1117,7 @@ const opencodeContexts = new Map();
 const detachedContexts = new Set();
 function detachRuntime(agentId, rt) {
   if (!rt) return false;
-  if (!(rt.proc || rt.run)) return false;
+  if (!(rt.proc || rt.run || rt.remoteAbort)) return false;
   detachedContexts.add(rt);
   if (rt.__opencodeCtx && rt.sessionId) opencodeContexts.set(rt.sessionId, rt);
   return true;
@@ -1131,8 +1209,8 @@ function archiveExternalSession(agentId, rt) {
   const dir = path.join(HISTORY_ARCHIVE_DIR, archiveSafeName(agentId));
   const file = path.join(dir, archiveSafeName(id) + ".json");
   fsp
-    .mkdir(dir, { recursive: true })
-    .then(() => fsp.writeFile(file + ".tmp", JSON.stringify(rec)))
+    .mkdir(dir, { recursive: true, mode: 0o700 })
+    .then(() => fsp.writeFile(file + ".tmp", JSON.stringify(rec), { mode: 0o600 }))
     .then(() => fsp.rename(file + ".tmp", file))
     .catch(() => {});
 }
@@ -1588,6 +1666,66 @@ async function probeGenericModels(bin, spec) {
   }
   return { models, defaultModel, version };
 }
+function ensureFallbackModels(models) {
+  const list = Array.isArray(models) ? models.filter((m) => m && m.id) : [];
+  if (list.length) return list;
+  // 探测失败或 CLI 不提供模型列表时，仍然允许选择和调用；不再出现“看得见、点不动”。
+  return [{ id: "default", label: "默认模型", provider: "", default: true }];
+}
+function remoteAuthHeaders(spec) {
+  const headers = { Accept: "application/json" };
+  if (spec && spec.token) {
+    headers.Authorization = "Bearer " + spec.token;
+    headers["X-Agent-Web-Token"] = spec.token;
+  }
+  return headers;
+}
+async function probeRemoteAgent(spec) {
+  const models = [];
+  let probeError = "";
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
+  try {
+    if (spec.protocol === "openai") {
+      const res = await fetch(spec.url + "/v1/models", { headers: remoteAuthHeaders(spec), signal: ctrl.signal });
+      if (res.ok) {
+        const j = await res.json();
+        for (const m of (j && j.data) || []) {
+          if (m && m.id) addUniqueModel(models, spec.id, m.id, m.id);
+        }
+      } else {
+        probeError = "远端 HTTP " + res.status;
+      }
+    } else {
+      const res = await fetch(spec.url + "/api/agents", { headers: remoteAuthHeaders(spec), signal: ctrl.signal });
+      if (res.ok) {
+        const j = await res.json();
+        const list = (j && j.agents) || [];
+        const target = spec.remoteAgent
+          ? list.find((a) => a.id === spec.remoteAgent)
+          : list.find((a) => a && a.available);
+        if (target) {
+          for (const m of target.models || []) addUniqueModel(models, spec.id, m.id, m.label || m.id);
+        } else {
+          probeError = "远端未找到可用智能体" + (spec.remoteAgent ? "：" + spec.remoteAgent : "");
+        }
+      } else {
+        probeError = "远端 HTTP " + res.status;
+      }
+    }
+  } catch (err) {
+    probeError = String((err && err.message) || err);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!models.length) {
+    for (const m of ensureFallbackModels((spec.models || []).map((x) => ({ id: x.id, label: x.label, provider: spec.id })))) {
+      addUniqueModel(models, spec.id, m.id, m.label);
+    }
+  }
+  const defaultModel = models.find((m) => m.id === spec.defaultModelId) || models[0] || null;
+  return { models, defaultModel, probeError, version: "" };
+}
 async function detectAgents(force) {
   // 已有探测结果时立即返回，避免切换智能体时被模型探测阻塞；
   // 显式 refresh=1、缓存为空或缓存超过 TTL 时才重新探测。
@@ -1632,34 +1770,39 @@ async function detectAgents(force) {
     const order = Array.from(meta.keys());
     for (const entry of meta.values()) {
       const id = entry.id;
-      const bin = resolveBin(entry.binName);
+      const isRemote = !!(entry.spec && entry.spec.kind === "remote");
+      const bin = isRemote ? String(entry.spec.url || "") : resolveBin(entry.binName);
       if (!bin) continue;
       let probe;
-      if (id === "pi") probe = probePiModels(bin);
+      if (isRemote) probe = probeRemoteAgent(entry.spec);
+      else if (id === "pi") probe = probePiModels(bin);
       else if (id === "codex") probe = probeCodexModels(bin);
       else if (id === "opencode") probe = probeOpenCodeModels(bin);
       else probe = probeGenericModels(bin, entry.spec);
       jobs.push(
         probe
-          .catch(() => ({ models: [], defaultModel: null }))
+          .catch((err) => ({ models: [], defaultModel: null, probeError: String((err && err.message) || err) }))
           .then((result) => {
             if (debugProbe) {
               console.log(
-                "[probe] " + id + " " + (Date.now() - probeStart) + "ms bin=" + bin + " models=" + ((result && result.models) || []).length
+                "[probe] " + id + " " + (Date.now() - probeStart) + "ms bin=" + bin + " models=" + ((result && result.models) || []).length +
+                (result && result.probeError ? " error=" + result.probeError : "")
               );
             }
-            if (!result || result.unavailable) return;
+            if (!result || (!isRemote && result.unavailable)) return;
+            const models = ensureFallbackModels(result.models);
             agents.push({
               id,
               name: entry.name,
               available: true,
               bin,
-              models: result.models || [],
-              defaultModel: result.defaultModel || null,
+              models,
+              defaultModel: result.defaultModel || models[0] || null,
               kind: entry.kind,
               source: entry.source,
               description: entry.description,
               version: result.version || "",
+              probeError: result.probeError || "",
             });
           })
       );
@@ -1667,7 +1810,7 @@ async function detectAgents(force) {
     await Promise.all(jobs);
     agents.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
     if (debugProbe) console.log("[probe] total " + (Date.now() - probeStart) + "ms agents=" + agents.length);
-    agentCache.data = { agents };
+    agentCache.data = { agents, at: Date.now() };
     agentCache.at = Date.now();
     ensureAgentSelection(agentCache.data);
     lastAgentInventorySig = computeAgentInventorySignature();
@@ -1732,12 +1875,15 @@ async function getAgentsPayload(force) {
       id: a.id,
       name: a.name,
       available: a.available,
+      bin: a.bin || "",
       models: a.models,
       defaultModel: a.defaultModel,
       kind: a.kind || "",
       source: a.source || "",
       description: a.description || "",
       version: a.version || "",
+      probeError: a.probeError || "",
+      lastProbeAt: data.at || 0,
     })),
     workspace: WORKSPACE_REAL,
   };
@@ -1745,12 +1891,12 @@ async function getAgentsPayload(force) {
 function anyAgentRunning() {
   if (anyPiRunning() || anyCodexRunning() || anyOpenCodeRunning()) return true;
   for (const rt of detachedContexts) {
-    if (rt && (rt.proc || rt.run)) return true;
+    if (rt && (rt.proc || rt.run || rt.remoteAbort)) return true;
   }
   for (const id of Object.keys(agentRuntime)) {
     if (NATIVE_AGENT_ORDER.includes(id)) continue;
     const rt = agentRuntime[id];
-    if (rt && (rt.proc || rt.run)) return true;
+    if (rt && (rt.proc || rt.run || rt.remoteAbort)) return true;
   }
   return false;
 }
@@ -1762,10 +1908,10 @@ function runningAgentIds() {
   for (const id of Object.keys(agentRuntime)) {
     if (NATIVE_AGENT_ORDER.includes(id)) continue;
     const rt = agentRuntime[id];
-    if (rt && (rt.proc || rt.run) && !ids.includes(id)) ids.push(id);
+    if (rt && (rt.proc || rt.run || rt.remoteAbort) && !ids.includes(id)) ids.push(id);
   }
   for (const rt of detachedContexts) {
-    if (!rt || !(rt.proc || rt.run)) continue;
+    if (!rt || !(rt.proc || rt.run || rt.remoteAbort)) continue;
     const owner = rt.__genericAgent || null;
     if (owner && !ids.includes(owner)) ids.push(owner);
   }
@@ -1783,7 +1929,8 @@ async function setAgentSelection(agentId, modelPayload, opts) {
   if (!model) throw httpError(400, "该智能体没有可用模型");
   if (anyAgentRunning() && !(opts && opts.allowRunning)) throw httpError(409, "当前智能体正在运行，请先停止或等待完成");
   if (agentId === "pi") {
-    if (!modelEquals(bridge.currentModel, model)) {
+    const skipExplicit = model.id === "default" && !model.provider;
+    if (!skipExplicit && !modelEquals(bridge.currentModel, model)) {
       if (bridge.busy) {
         // 正在运行：先记下，等本轮 agent_settled 后再切换，不打断当前回合。
         bridge.desiredModel = { provider: model.provider, id: model.id };
@@ -1872,7 +2019,24 @@ function emitAgentRecord(rec) {
   bridge.broadcast({ kind: "pi", record: rec });
 }
 function emitAgentRecordFor(rt, rec) {
+  if (rt && rt.__group) {
+    // 群聊成员运行时：事件只进入群聊流，不污染单聊视图。
+    const g = rt.__group;
+    if (typeof g.onRecord === "function") {
+      try { g.onRecord(rec); } catch { /* ignore */ }
+    }
+    broadcastGroupRecord(g, rec);
+    return;
+  }
   const owner = rt ? (rt.__opencodeCtx ? "opencode" : rt.__codexCtx ? "codex" : rt.__genericAgent || null) : null;
+  if (owner && remoteSinks.size) {
+    const sid = rt && rt.sessionId;
+    for (const sink of remoteSinks) {
+      if (sink.agent !== owner) continue;
+      if (sink.sessionId && sid && sink.sessionId !== sid) continue;
+      try { sink.write(rec); } catch { /* ignore */ }
+    }
+  }
   if (owner && (rt !== agentRuntime[owner] || selectedAgent !== owner)) return;
   emitAgentRecord(rec);
 }
@@ -2526,18 +2690,22 @@ function startCodexAppServerPrompt(rt, text, model, bin) {
   run().catch((err) => fail(String((err && err.message) || err)));
   return externalResponse("prompt", true, { disposition: "started" });
 }
-function startExternalPrompt(agentId, text) {
+function startExternalPrompt(agentId, text, opts) {
+  opts = opts || {};
   return detectAgents(false).then((data) => {
     const spec = GENERIC_SPECS.get(agentId) || null;
     const def = AGENT_DEFS[agentId] || null;
-    const rt = def ? agentRuntime[agentId] : ensureGenericRuntime(agentId);
+    const rt = opts.rt || (def ? agentRuntime[agentId] : ensureGenericRuntime(agentId));
     if (!rt) return externalResponse("prompt", false, "不支持的智能体：" + agentId);
-    if (rt.proc || rt.run) return externalResponse("prompt", false, "当前智能体正在运行，请等待完成或先停止");
-    const model = resolveAgentModel(agentId, data);
+    if (rt.proc || rt.run || rt.remoteAbort) return externalResponse("prompt", false, "当前智能体正在运行，请等待完成或先停止");
+    const model = opts.model || resolveAgentModel(agentId, data);
     if (!model) return externalResponse("prompt", false, "该智能体没有可用模型");
     if (!def && !spec) return externalResponse("prompt", false, "不支持的智能体：" + agentId);
-    const bin = resolveBin(def ? def.bin() : spec.command);
-    if (!bin) return externalResponse("prompt", false, agentDisplayName(agentId) + " 未安装");
+    if (spec && spec.kind === "remote") return startRemoteAgentPrompt(agentId, rt, text, model, spec);
+    // 复用探测阶段解析出的绝对路径，避免二次解析因 PATH 变化或 Windows 包装脚本而失败。
+    const cached = (data.agents || []).find((a) => a.id === agentId);
+    const bin = (cached && cached.bin) || resolveBin(def ? def.bin() : spec.command);
+    if (!bin) return externalResponse("prompt", false, agentDisplayName(agentId) + " 未安装（未在 PATH 中找到可执行文件）");
     if (spec) return startGenericAgentPrompt(agentId, rt, text, model, bin, spec);
 
     if (agentId === "opencode" && opencodeV2) {
@@ -2549,23 +2717,24 @@ function startExternalPrompt(agentId, text) {
     initExternalRun(rt);
 
     let args;
+    const explicitModel = model.id && model.id !== "default" ? ["--model", model.id] : [];
     if (agentId === "codex") {
       if (rt.sessionId) {
         args = [
           "exec", "resume", "--json", "--skip-git-repo-check",
-          "--dangerously-bypass-approvals-and-sandbox", "--model", model.id,
+          "--dangerously-bypass-approvals-and-sandbox", ...explicitModel,
           rt.sessionId, "-",
         ];
       } else {
         args = [
           "exec", "--json", "--skip-git-repo-check",
-          "--dangerously-bypass-approvals-and-sandbox", "--model", model.id, "-",
+          "--dangerously-bypass-approvals-and-sandbox", ...explicitModel, "-",
         ];
       }
     } else {
       args = ["run", "--format", "json"];
       if (opencodeV2) args.push("--thinking");
-      args.push("--model", model.id);
+      args.push(...explicitModel);
       if (rt.sessionId) args.push("--session", rt.sessionId);
       args.push("--", text);
     }
@@ -3138,6 +3307,200 @@ function startGenericAgentPrompt(agentId, rt, text, model, bin, spec) {
   });
   return externalResponse("prompt", true, { disposition: "started" });
 }
+/* ----- 远程智能体适配器：agent-web 协议与 OpenAI 兼容协议 ----- */
+function finalizeRemoteRun(agentId, rt, stopReason, errorMessage) {
+  if (!rt || rt.finalized) return;
+  rt.finalized = true;
+  rt.remoteAbort = null;
+  rt.run = null;
+  if (rt.remoteTimer) {
+    clearTimeout(rt.remoteTimer);
+    rt.remoteTimer = null;
+  }
+  finishExternalRun(agentId, rt, stopReason || (rt.aborted ? "aborted" : "stop"), errorMessage || rt.errorMessage || "");
+}
+function applyRemoteRecord(rt, agentId, rec) {
+  if (!rec || typeof rec !== "object") return;
+  const type = rec.type;
+  if (type === "agent_settled") {
+    finalizeRemoteRun(agentId, rt, "stop", "");
+    return;
+  }
+  if (type === "error") {
+    if (rec.message || rec.error) rt.errorMessage = String(rec.message || rec.error);
+    return;
+  }
+  if (type === "message_update") {
+    const ev = rec.assistantMessageEvent || {};
+    if (ev.type === "text_delta" && ev.delta) rt.text += ev.delta;
+    else if (ev.type === "thinking_delta" && ev.delta) rt.thinkText += ev.delta;
+    emitAgentRecordFor(rt, rec);
+    return;
+  }
+  if (type === "message_end") {
+    const msg = rec.message || {};
+    if (msg.role === "user") return; // 本地启动时已回显用户消息，避免重复
+    if (msg.role === "assistant") {
+      const blocks = Array.isArray(msg.content) ? msg.content : [];
+      let text = "";
+      let think = "";
+      for (const b of blocks) {
+        if (!b) continue;
+        if (b.type === "text") text += b.text || "";
+        else if (b.type === "thinking") think += b.thinking || b.text || "";
+      }
+      if (text && !rt.text) rt.text = text;
+      if (think && !rt.thinkText) rt.thinkText = think;
+      return;
+    }
+    emitAgentRecordFor(rt, rec);
+    return;
+  }
+  emitAgentRecordFor(rt, rec);
+}
+function startRemoteAgentPrompt(agentId, rt, text, model, spec) {
+  initExternalRun(rt);
+  rt.__genericAgent = agentId;
+  const ac = new AbortController();
+  rt.remoteAbort = ac;
+  rt.remoteTimer = null;
+  const timeoutMs = Math.max(1000, Math.min(3600000, Number(spec.timeoutSeconds || 600) * 1000));
+  rt.remoteTimer = setTimeout(() => {
+    if (rt.finalized) return;
+    rt.errorMessage = "远程智能体执行超时";
+    try { ac.abort(); } catch { /* ignore */ }
+    finalizeRemoteRun(agentId, rt, "error", rt.errorMessage);
+  }, timeoutMs);
+  if (rt.remoteTimer.unref) rt.remoteTimer.unref();
+  rt.history.push({ role: "user", content: [{ type: "text", text }] });
+  persistExternalState();
+  emitAgentRecordFor(rt, { type: "agent_start" });
+  emitAgentRecordFor(rt, { type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
+
+  const headers = remoteAuthHeaders(spec);
+  headers["Content-Type"] = "application/json";
+  headers.Accept = "text/event-stream";
+  const isOpenAI = spec.protocol === "openai";
+  let url;
+  let init;
+  const modelId = (model && model.id && model.id !== "default" ? model.id : spec.model) || "";
+  if (isOpenAI) {
+    const msgs = [];
+    for (const m of rt.history) {
+      if (!m || !m.content) continue;
+      const blocks = Array.isArray(m.content) ? m.content : [{ type: "text", text: String(m.content) }];
+      const content = blocks
+        .map((b) => (b && typeof b === "object" ? (b.type === "text" ? b.text || "" : b.type === "thinking" ? b.thinking || "" : "") : String(b || "")))
+        .filter(Boolean)
+        .join("\n");
+      if (content) msgs.push({ role: m.role === "assistant" ? "assistant" : "user", content });
+    }
+    url = spec.url + "/v1/chat/completions";
+    init = { method: "POST", headers, body: JSON.stringify({ model: modelId, messages: msgs, stream: true }), signal: ac.signal };
+  } else {
+    url = spec.url + "/api/remote/prompt";
+    init = {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ agent: spec.remoteAgent || "pi", message: text, sessionId: rt.sessionId || undefined }),
+      signal: ac.signal,
+    };
+  }
+
+  const handleRemoteEvent = (ev) => {
+    if (!ev || typeof ev !== "object") return;
+    if (ev.type === "session") {
+      if (ev.sessionId && ev.sessionId !== rt.sessionId) {
+        rt.sessionId = String(ev.sessionId);
+        persistExternalState();
+      }
+      return;
+    }
+    if (ev.type === "record") return applyRemoteRecord(rt, agentId, ev.record);
+    if (ev.type === "done") {
+      finalizeRemoteRun(agentId, rt, "stop", "");
+      return;
+    }
+    if (ev.type === "error") {
+      rt.errorMessage = String(ev.error || "远程智能体错误");
+      finalizeRemoteRun(agentId, rt, "error", rt.errorMessage);
+    }
+  };
+
+  (async () => {
+    try {
+      const res = await fetch(url, init);
+      if (!res.ok) {
+        let detail = "";
+        try { detail = (await res.text()).slice(0, 500); } catch { /* ignore */ }
+        throw new Error("HTTP " + res.status + (detail ? "：" + detail : ""));
+      }
+      if (!res.body) throw new Error("未返回响应体");
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf8");
+      let buf = "";
+      let dataLines = [];
+      const dispatch = () => {
+        if (!dataLines.length) return;
+        const payload = dataLines.join("\n");
+        dataLines = [];
+        if (!payload) return;
+        if (payload === "[DONE]") {
+          finalizeRemoteRun(agentId, rt, "stop", "");
+          return;
+        }
+        let ev;
+        try { ev = JSON.parse(payload); } catch { return; }
+        if (!isOpenAI) {
+          handleRemoteEvent(ev);
+          return;
+        }
+        if (ev.error) {
+          rt.errorMessage = String(ev.error.message || ev.error);
+          finalizeRemoteRun(agentId, rt, "error", rt.errorMessage);
+          return;
+        }
+        const choices = ev.choices || [];
+        for (const c of choices) {
+          const delta = c && (c.delta || c.message);
+          const piece = (delta && (delta.content || delta.text)) || (c && c.text) || "";
+          if (piece) rt.appendText(String(piece));
+        }
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, idx).replace(/\r$/, "");
+          buf = buf.slice(idx + 1);
+          if (line === "") {
+            dispatch();
+            continue;
+          }
+          if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+        }
+        if (rt.finalized) {
+          try { await reader.cancel(); } catch { /* ignore */ }
+          break;
+        }
+      }
+      dispatch();
+      if (!rt.finalized) finalizeRemoteRun(agentId, rt, rt.aborted ? "aborted" : "stop", "");
+    } catch (err) {
+      if (rt.finalized) return;
+      if (rt.aborted || (err && err.name === "AbortError")) {
+        finalizeRemoteRun(agentId, rt, "aborted", "");
+        return;
+      }
+      rt.errorMessage = "远程智能体调用失败：" + String((err && err.message) || err);
+      finalizeRemoteRun(agentId, rt, "error", rt.errorMessage);
+    }
+  })();
+
+  return externalResponse("prompt", true, { disposition: "started" });
+}
 function handleCodexEvent(rt, ev) {
   if (ev.type === "thread.started" && ev.thread_id) {
     if (rt.sessionId !== ev.thread_id) {
@@ -3526,6 +3889,11 @@ function finishExternalRun(agentId, rt, stopReason, errorMessage) {
   if (errorMessage) msg.errorMessage = errorMessage;
   emitAgentRecordFor(rt, { type: "message_end", message: msg });
   rt.history.push(msg);
+  if (rt.__group) {
+    // 群聊成员的独立运行时：不写入单聊会话存档/状态，由群聊编排器持久化。
+    emitAgentRecordFor(rt, { type: "agent_settled" });
+    return;
+  }
   archiveExternalSession(agentId, rt);
   persistExternalState();
   emitAgentRecordFor(rt, { type: "agent_settled" });
@@ -3577,8 +3945,14 @@ function finalizeExternalRun(agentId, code, signal, rtArg) {
   }
   finishExternalRun(agentId, rt, stopReason, errorMessage);
 }
-async function abortExternalPrompt(agentId) {
-  const rt = agentRuntime[agentId];
+async function abortExternalPrompt(agentId, opts) {
+  const rt = (opts && opts.rt) || agentRuntime[agentId];
+  if (rt && rt.remoteAbort) {
+    rt.aborted = true;
+    try { rt.remoteAbort.abort(); } catch { /* ignore */ }
+    finalizeRemoteRun(agentId, rt, "aborted", "");
+    return externalResponse("abort", true, { aborted: true });
+  }
   if (rt && rt.run) {
     rt.aborted = true;
     const run = rt.run;
@@ -3649,7 +4023,7 @@ function externalState(agentId, data) {
   if (!rt) return externalResponse("get_state", false, "不支持的智能体：" + agentId);
   const model = resolveAgentModel(agentId, data);
   return externalResponse("get_state", true, {
-    isStreaming: !!(rt.proc || rt.run),
+    isStreaming: !!(rt.proc || rt.run || rt.remoteAbort),
     model: model ? { provider: model.provider, id: model.id } : null,
     sessionId: rt.sessionId,
     sessionName: agentDisplayName(agentId),
@@ -3821,17 +4195,25 @@ async function listPiHistorySessions() {
 async function findPiSessionFile(id) {
   if (!id) return null;
   const files = await listPiSessionFiles();
+  // 历史会话目录位于用户主目录，可能同时存有其他工作区（其他用户）的会话，
+  // 必须校验会话 cwd 属于当前工作区，避免跨用户读取或切换。
+  const owned = async (file) => {
+    const item = await readPiSessionSummary(file);
+    return !!(item && item.meta && piCwdMatches(item.meta.cwd));
+  };
   for (const file of files) {
-    if (path.basename(file).includes(id)) return file;
+    if (!path.basename(file).includes(id)) continue;
+    if (await owned(file)) return file;
   }
   for (const file of files) {
+    let rec;
     try {
       const first = (await fsp.readFile(file, "utf8")).split("\n", 1)[0] || "";
-      const rec = JSON.parse(first);
-      if (rec && rec.type === "session" && rec.id === id) return file;
+      rec = JSON.parse(first);
     } catch {
-      /* ignore */
+      continue;
     }
+    if (rec && rec.type === "session" && rec.id === id && piCwdMatches(rec.cwd)) return file;
   }
   return null;
 }
@@ -3882,6 +4264,7 @@ async function getPiHistorySession(id) {
   if (!file) return null;
   const summary = await readPiSessionSummary(file);
   if (!summary) return null;
+  if (!piCwdMatches(summary.meta.cwd)) return null;
   let raw;
   try {
     raw = await fsp.readFile(file, "utf8");
@@ -3927,18 +4310,15 @@ async function listOpenCodeHistorySessions() {
   if (!res.ok) throw new Error("读取 OpenCode 会话列表失败：" + (await opencodeResponseError(res)));
   const payload = await res.json();
   const all = (payload && (payload.data || payload.sessions)) || [];
-  const targets = new Set([path.resolve(CWD), WORKSPACE, WORKSPACE_REAL].filter(Boolean).map((x) => path.resolve(x)));
+  // OpenCode 服务数据目录是所有工作区共享的，必须按会话所属目录过滤，
+  // 并且路径比较在 Windows 上需忽略大小写。
+  const targets = new Set([CWD, WORKSPACE, WORKSPACE_REAL].filter(Boolean).map((x) => pathKeyNorm(x)));
   const sessions = [];
   for (const s of all) {
     if (!s || !s.id) continue;
     const dir = s.location && s.location.directory;
-    if (dir) {
-      try {
-        if (!targets.has(path.resolve(dir))) continue;
-      } catch {
-        continue;
-      }
-    }
+    if (!dir) continue;
+    if (!targets.has(pathKeyNorm(dir))) continue;
     if (s.parentID) continue;
     sessions.push({
       agent: "opencode",
@@ -4003,6 +4383,13 @@ async function getOpenCodeHistorySession(id) {
     } catch {
       /* ignore */
     }
+  }
+  // 校验会话归属当前工作区，防止通过会话 ID 读取或切换到其他用户的 OpenCode 会话。
+  {
+    const dir = info && info.location && info.location.directory;
+    if (!dir) return null;
+    const targets = [CWD, WORKSPACE, WORKSPACE_REAL].filter(Boolean).map((x) => pathKeyNorm(x));
+    if (!targets.includes(pathKeyNorm(dir))) return null;
   }
   const rows = [];
   let cursor = "";
@@ -4199,10 +4586,17 @@ async function listCodexHistorySessions() {
 async function findCodexSessionFile(id) {
   if (!id) return null;
   const files = await listCodexSessionFiles();
-  for (const file of files) if (path.basename(file).includes(id)) return file;
+  // Codex 会话目录是共享的用户主目录，需要确认会话 cwd 属于当前工作区。
+  const owned = async (file) => {
+    const item = await readCodexSession(file, false);
+    return !!(item && item.meta && piCwdMatches(item.meta.cwd));
+  };
+  for (const file of files) {
+    if (path.basename(file).includes(id) && (await owned(file))) return file;
+  }
   for (const file of files) {
     const item = await readCodexSession(file, false);
-    if (item && item.meta.id === id) return file;
+    if (item && item.meta.id === id && piCwdMatches(item.meta.cwd)) return file;
   }
   return null;
 }
@@ -4212,6 +4606,7 @@ async function getCodexHistorySession(id) {
   const item = await readCodexSession(file, true);
   if (!item) return null;
   const meta = item.meta;
+  if (!piCwdMatches(meta.cwd)) return null;
   return {
     agent: "codex",
     id: meta.id,
@@ -4478,7 +4873,7 @@ async function collectGeminiSessions(agentId, extraRoots) {
   const push = (rec, cwd) => {
     if (!rec || !rec.id || !rec.messages.length) return;
     const cwds = [cwd, rec.cwd, ...(rec.directories || [])].filter(Boolean);
-    if (cwds.length && !cwds.some(pathMatchesWorkspace)) return;
+    if (!cwds.length || !cwds.some(pathMatchesWorkspace)) return;
     if (seen.has(rec.id)) return;
     seen.add(rec.id);
     if (!rec.cwd && cwd) rec.cwd = cwd;
@@ -4768,7 +5163,7 @@ async function collectClaudeSessions(agentId, extraRoots) {
     for (const f of files) {
       const rec = await readClaudeSessionFile(path.join(dir, f), agentId);
       if (!rec || !rec.messages.length) continue;
-      if (rec.cwd && !pathMatchesWorkspace(rec.cwd)) continue;
+      if (!rec.cwd || !pathMatchesWorkspace(rec.cwd)) continue;
       if (seen.has(rec.id)) continue;
       seen.add(rec.id);
       out.push(rec);
@@ -4815,7 +5210,7 @@ async function collectGenericNativeSessions(agentId) {
   const merge = (list) => {
     for (const rec of list || []) {
       if (!rec || !rec.id || !rec.messages || !rec.messages.length) continue;
-      if (rec.cwd && !pathMatchesWorkspace(rec.cwd)) continue;
+      if (!rec.cwd || !pathMatchesWorkspace(rec.cwd)) continue;
       if (seen.has(rec.id)) continue;
       seen.add(rec.id);
       rec.agent = agentId;
@@ -4941,6 +5336,17 @@ async function listHistorySessions() {
   } catch (err) {
     warnings.push("会话存档：" + ((err && err.message) || err));
   }
+  // 群聊会话：与单智能体会话合并展示，带 type:"group" 与成员信息。
+  try {
+    for (const rec of await readGroupSessions(false)) {
+      const key = "group|" + rec.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      sessions.push(groupSessionView(rec));
+    }
+  } catch (err) {
+    warnings.push("群聊会话：" + ((err && err.message) || err));
+  }
   sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   return { sessions, warnings };
 }
@@ -4954,6 +5360,7 @@ async function getArchivedSession(agentId, id) {
 }
 async function getHistorySession(agentId, id) {
   if (!agentId) agentId = /^ses_/.test(id) ? "opencode" : "pi";
+  if (agentId === "group") return getGroupSession(id);
   const p = HISTORY_PROVIDERS[agentId] || getDynamicHistoryProvider(agentId);
   if (p) {
     try {
@@ -4968,6 +5375,7 @@ async function getHistorySession(agentId, id) {
 
 async function switchHistorySession(agentId, id) {
   if (!id) throw httpError(400, "缺少会话 ID");
+  if (agentId === "group") return switchGroupSession(id);
   if (!HISTORY_PROVIDERS[agentId]) {
     const dyn = getDynamicHistoryProvider(agentId);
     if (dyn) {
@@ -4996,7 +5404,7 @@ async function switchHistorySession(agentId, id) {
     : agentId === "codex" ? makeCodexContext(id, messages)
     : makeGenericContext(agentId, session.synthetic ? null : id, messages);
   if (agentId !== "opencode" && agentId !== "codex" && session.synthetic) fresh.localSessionId = id;
-  if (rt.proc || rt.run) {
+  if (rt.proc || rt.run || rt.remoteAbort) {
     // 旧会话在后台继续运行，当前视图切到目标会话。
     detachRuntime(agentId, rt);
     agentRuntime[agentId] = fresh;
@@ -5035,14 +5443,702 @@ async function handleExternalCommand(agentId, body) {
   }
 }
 
+/* ------------------------- 群聊 ------------------------- */
+
+// 群聊编排：每个成员使用独立的运行时实例（PiBridge / 通用上下文 / OpenCode / Codex 上下文），
+// 不会干扰单聊会话；群聊记录独立存档到 HISTORY_ARCHIVE_DIR/_group/<sessionId>.json。
+const GROUP_ARCHIVE_DIR = path.join(HISTORY_ARCHIVE_DIR, "_group");
+const GROUP_CONTEXT_MAX_CHARS = 60000;
+const GROUP_CONTEXT_MSG_MAX_CHARS = 8000;
+let groupSeq = 0;
+function groupId(prefix) {
+  groupSeq = (groupSeq + 1) % 100000;
+  return (prefix || "g") + "-" + Date.now().toString(36) + "-" + groupSeq.toString(36) + "-" + randomUUID().slice(0, 6);
+}
+function normalizeGroupMember(raw, data) {
+  if (typeof raw === "string") raw = { agentId: raw };
+  if (!raw || typeof raw !== "object") return null;
+  const agentId = String(raw.agentId || raw.agent || raw.id || "").trim();
+  if (!agentId) return null;
+  const agent = data && (data.agents || []).find((a) => a.id === agentId && a.available);
+  if (!agent) return null;
+  let model = null;
+  const mp = raw.model;
+  if (mp && typeof mp === "object" && mp.id) {
+    const found = (agent.models || []).find((m) => m.id === mp.id && (!mp.provider || m.provider === mp.provider));
+    if (found) model = { provider: found.provider || "", id: found.id };
+  } else if (typeof mp === "string" && mp) {
+    const found = (agent.models || []).find((m) => m.id === mp);
+    if (found) model = { provider: found.provider || "", id: found.id };
+  }
+  if (!model) {
+    const dm = agent.defaultModel || (agent.models || [])[0] || null;
+    if (dm) model = { provider: dm.provider || "", id: dm.id };
+  }
+  return { agentId, model };
+}
+function groupMembersFor(data) {
+  const raw = Array.isArray(savedState.groupMembers) ? savedState.groupMembers : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const m = normalizeGroupMember(item, data);
+    if (!m || seen.has(m.agentId)) continue;
+    seen.add(m.agentId);
+    out.push(m);
+  }
+  return out;
+}
+function groupView(data) {
+  const members = groupMembersFor(data);
+  return {
+    ok: true,
+    members,
+    mode: savedState.groupMode === "parallel" ? "parallel" : "sequential",
+    shareContext: savedState.groupShareContext !== false,
+    sessionId: groupSessionId || null,
+    running: !!(groupRun && groupRun.running),
+    runningAgent: groupRun && groupRun.running ? ((groupRun.activeAgents || []).find(Boolean) || "") : "",
+    runningAgents: groupRun && groupRun.running ? (groupRun.activeAgents || []).filter(Boolean) : [],
+  };
+}
+function activeGroupMembers() {
+  const raw = Array.isArray(savedState.groupMembers) ? savedState.groupMembers : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const agentId = String(item.agentId || item.agent || item.id || "").trim();
+    if (!agentId || seen.has(agentId)) continue;
+    seen.add(agentId);
+    const model = item.model && item.model.id ? { provider: String(item.model.provider || ""), id: String(item.model.id) } : null;
+    out.push({ agentId, model });
+  }
+  return out;
+}
+function groupMemberName(agentId) {
+  const a = agentCache.data && (agentCache.data.agents || []).find((x) => x.id === agentId);
+  if (a && a.name) return a.name;
+  return agentDisplayName(agentId);
+}
+function groupSafeFile(id) {
+  return String(id || "").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
+}
+function groupSessionFile(id) {
+  return path.join(GROUP_ARCHIVE_DIR, groupSafeFile(id) + ".json");
+}
+function persistGroupSession() {
+  if (!groupSession || !groupSession.id) return;
+  const rec = Object.assign({}, groupSession, { updatedAt: groupSession.updatedAt || Date.now() });
+  groupSession = rec;
+  try {
+    fs.mkdirSync(GROUP_ARCHIVE_DIR, { recursive: true, mode: 0o700 });
+    const file = groupSessionFile(rec.id);
+    const tmp = file + ".tmp-" + process.pid + "-" + Date.now();
+    fs.writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch { /* 持久化失败不影响当前会话 */ }
+}
+async function readGroupSessions(withMessages) {
+  let files = [];
+  try {
+    files = await fsp.readdir(GROUP_ARCHIVE_DIR);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const f of files) {
+    if (!f.endsWith(".json")) continue;
+    try {
+      const rec = JSON.parse(await fsp.readFile(path.join(GROUP_ARCHIVE_DIR, f), "utf8"));
+      if (!rec || !rec.id) continue;
+      if (!withMessages) {
+        rec.messageCount = Array.isArray(rec.messages) ? rec.messages.length : 0;
+        delete rec.messages;
+      }
+      out.push(rec);
+    } catch { /* ignore */ }
+  }
+  out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return out;
+}
+function groupSessionView(rec) {
+  const members = Array.isArray(rec.members) ? rec.members : [];
+  const names = members.map((m) => m.name || groupMemberName(m.agentId)).filter(Boolean);
+  const firstUser = rec.firstUser || "";
+  return {
+    type: "group",
+    agent: "group",
+    id: rec.id,
+    title: rec.title || historyShortText(firstUser, 60) || "群聊会话",
+    preview: historyShortText(firstUser, 120),
+    updatedAt: rec.updatedAt || 0,
+    messageCount: rec.messageCount || (Array.isArray(rec.messages) ? rec.messages.length : 0),
+    members: members.map((m) => ({ agentId: m.agentId, name: m.name || groupMemberName(m.agentId) })),
+    memberNames: names,
+    current: isGroupActive(rec.id),
+  };
+}
+function isGroupActive(id) {
+  return groupChatActive && !!groupSession && groupSession.id === id;
+}
+async function getGroupSession(id) {
+  for (const rec of await readGroupSessions(true)) {
+    if (rec.id === id) return Object.assign(groupSessionView(rec), { messages: rec.messages || [] });
+  }
+  return null;
+}
+async function switchGroupSession(id) {
+  const rec = (await readGroupSessions(true)).find((r) => r.id === id);
+  if (!rec) throw httpError(404, "未找到该会话");
+  if (groupRun && groupRun.running) {
+    throw httpError(409, "群聊正在运行中，请先停止或等待完成再切换会话");
+  }
+  shutdownGroupContexts();
+  groupSession = {
+    id: rec.id,
+    title: rec.title || "",
+    firstUser: rec.firstUser || "",
+    members: Array.isArray(rec.members) ? rec.members : [],
+    messages: Array.isArray(rec.messages) ? rec.messages : [],
+    memberSessions: rec.memberSessions && typeof rec.memberSessions === "object" ? rec.memberSessions : {},
+    createdAt: rec.createdAt || Date.now(),
+    updatedAt: rec.updatedAt || Date.now(),
+  };
+  groupContexts = new Map();
+  groupChatActive = true;
+  persistState({ groupChatActive: true, groupSessionId: groupSession.id });
+  return { ok: true, type: "group", agent: "group", id: groupSession.id, currentAgent: "group" };
+}
+
+// 成员独立运行时：不注册进 agentRuntime / 单聊上下文集合，只在群聊生命周期内存在。
+let groupContexts = new Map(); // agentId -> { rt, kind }
+let groupRun = null;
+let groupSession = null;
+let groupSessionId = "";
+let groupChatActive = !!(savedState && savedState.groupChatActive === true && savedState.groupSessionId);
+if (groupChatActive) {
+  groupSessionId = String(savedState.groupSessionId || "");
+  try {
+    const raw = JSON.parse(fs.readFileSync(groupSessionFile(groupSessionId), "utf8"));
+    if (raw && raw.id) {
+      groupSession = {
+        id: raw.id,
+        title: raw.title || "",
+        firstUser: raw.firstUser || "",
+        members: Array.isArray(raw.members) ? raw.members : [],
+        messages: Array.isArray(raw.messages) ? raw.messages : [],
+        memberSessions: raw.memberSessions && typeof raw.memberSessions === "object" ? raw.memberSessions : {},
+        createdAt: raw.createdAt || Date.now(),
+        updatedAt: raw.updatedAt || Date.now(),
+      };
+    }
+  } catch {
+    groupSession = null;
+  }
+}
+function broadcastGroupRecord(g, rec) {
+  if (!g || !rec) return;
+  const wrapped = Object.assign({}, rec, {
+    __group: true,
+    groupId: g.groupId,
+    groupSessionId: g.sessionId,
+    groupAgent: g.agentId,
+    groupAgentName: g.agentName || groupMemberName(g.agentId),
+    groupRound: g.round,
+  });
+  const data = "data: " + JSON.stringify({ kind: "group", record: wrapped }) + "\n\n";
+  for (const res of sseClients) {
+    try { res.write(data); } catch { /* ignore */ }
+  }
+}
+function emitGroupControl(g, rec) {
+  const wrapped = Object.assign({}, rec, {
+    __group: true,
+    groupId: g.groupId,
+    groupSessionId: g.sessionId,
+    groupAgent: g.agentId,
+    groupAgentName: g.agentName || groupMemberName(g.agentId),
+    groupRound: g.round,
+  });
+  const data = "data: " + JSON.stringify({ kind: "group", record: wrapped }) + "\n\n";
+  for (const res of sseClients) {
+    try { res.write(data); } catch { /* ignore */ }
+  }
+}
+function makeGroupContext(agentId, savedSessionId) {
+  const sid = savedSessionId || null;
+  if (agentId === "pi") {
+    const b = new PiBridge(sid);
+    const ctx = { kind: "pi", bridge: b, rt: null };
+    return ctx;
+  }
+  const spec = GENERIC_SPECS.get(agentId) || null;
+  const def = AGENT_DEFS[agentId] || null;
+  let rt;
+  if (agentId === "opencode") {
+    rt = { proc: null, run: null, sessionId: sid, history: [], __opencodeCtx: true };
+  } else if (agentId === "codex") {
+    rt = { proc: null, sessionId: sid, history: [], __codexCtx: true };
+  } else {
+    rt = makeGenericContext(agentId, sid, []);
+  }
+  if (!def && !spec) return null;
+  return { kind: spec ? "generic" : (agentId === "opencode" ? "opencode" : agentId === "codex" ? "codex" : "generic"), rt };
+}
+function groupContextFor(agentId, g) {
+  let ctx = groupContexts.get(agentId);
+  if (!ctx) {
+    const saved = groupSession && groupSession.memberSessions && groupSession.memberSessions[agentId];
+    ctx = makeGroupContext(agentId, saved || null);
+    if (!ctx) return null;
+    groupContexts.set(agentId, ctx);
+  }
+  if (ctx.bridge) ctx.bridge.__group = g;
+  if (ctx.rt) ctx.rt.__group = g;
+  return ctx;
+}
+function shutdownGroupContexts() {
+  for (const ctx of groupContexts.values()) {
+    try {
+      if (ctx.bridge) {
+        ctx.bridge.shutdown();
+        piBridgeInstances.delete(ctx.bridge);
+      }
+      if (ctx.rt) {
+        if (ctx.rt.proc) killProcessTree(ctx.rt.proc);
+        if (ctx.rt.run) { try { ctx.rt.run.ac.abort(); } catch { /* ignore */ } }
+        if (ctx.rt.remoteAbort) { try { ctx.rt.remoteAbort.abort(); } catch { /* ignore */ } }
+      }
+    } catch { /* ignore */ }
+  }
+  groupContexts.clear();
+}
+function groupAssistantText(msg) {
+  if (!msg || !msg.content) return "";
+  const blocks = Array.isArray(msg.content) ? msg.content : [{ type: "text", text: String(msg.content) }];
+  return blocks
+    .map((b) => (b && (b.type === "text" ? b.text || "" : b.type === "thinking" ? b.thinking || "" : "")) || "")
+    .filter(Boolean)
+    .join("\n");
+}
+function groupContextPrompt(userText, transcript, selfAgentId, members, round) {
+  const selfName = groupMemberName(selfAgentId);
+  const memberNames = members.map((m) => groupMemberName(m.agentId)).join("、");
+  const parts = [];
+  parts.push("你正在参与一个多智能体群聊，群成员有：" + memberNames + "。");
+  parts.push("当前用户的最新消息如下：\n" + userText);
+  const others = transcript.filter((m) => m && m.agentId !== selfAgentId && (m.role === "assistant" || m.role === "user"));
+  let budget = GROUP_CONTEXT_MAX_CHARS;
+  const lines = [];
+  for (let i = others.length - 1; i >= 0; i--) {
+    const m = others[i];
+    const who = m.role === "user" ? "用户" : (m.agentName || groupMemberName(m.agentId || ""));
+    let text = m.role === "user" ? piContentPlainText(m.content) : groupAssistantText(m);
+    if (!text) continue;
+    if (text.length > GROUP_CONTEXT_MSG_MAX_CHARS) text = text.slice(0, GROUP_CONTEXT_MSG_MAX_CHARS) + "…";
+    const line = who + "：" + text;
+    if (line.length > budget) break;
+    budget -= line.length + 2;
+    lines.unshift(line);
+  }
+  if (lines.length) {
+    parts.push("以下是之前的群聊记录（越靠后越新）：\n" + lines.join("\n\n"));
+  }
+  parts.push("请你以「" + selfName + "」的身份，结合以上上下文回复用户；不要冒充其他成员，不要复述其他人的原话。");
+  return parts.join("\n\n");
+}
+async function runGroupMember(parentG, member, userText, transcript, members) {
+  const agentId = member.agentId;
+  const agentName = groupMemberName(agentId);
+  // 每个成员使用独立的群聊事件上下文，顺序/并行发言都互不干扰。
+  const g = {
+    groupId: parentG.groupId,
+    sessionId: parentG.sessionId,
+    round: parentG.round,
+    agentId,
+    agentName,
+    onRecord: null,
+  };
+  const ctx = groupContextFor(agentId, g);
+  if (!ctx) return { ok: false, error: "不支持的智能体：" + agentName };
+  if (parentG.currentAgents) parentG.currentAgents.add(agentId);
+  let settledResolve = null;
+  let settledReject = null;
+  const settled = new Promise((resolve, reject) => { settledResolve = resolve; settledReject = reject; });
+  let liveText = "";
+  let finalMsg = null;
+  let errorMessage = "";
+  let finished = false;
+  const finish = (rec) => {
+    if (finished) return;
+    finished = true;
+    settledResolve({ rec, finalMsg, liveText, errorMessage });
+  };
+  g.onRecord = (rec) => {
+    if (!rec) return;
+    if (rec.type === "message_end" && rec.message && rec.message.role === "assistant") {
+      finalMsg = rec.message;
+      const t = groupAssistantText(rec.message);
+      if (t) liveText = t;
+      if (rec.message.errorMessage) errorMessage = String(rec.message.errorMessage);
+    } else if (rec.type === "error" && (rec.message || rec.error)) {
+      errorMessage = String(rec.message || rec.error);
+    } else if (rec.type === "agent_settled") {
+      finish(rec);
+    }
+  };
+  const timeoutMs = Math.max(30000, Math.min(3600000, Number(envVar("GROUP_TIMEOUT_SECONDS") || 600) * 1000));
+  const timer = setTimeout(() => {
+    if (finished) return;
+    errorMessage = errorMessage || "执行超时";
+    try { abortGroupMember(agentId); } catch { /* ignore */ }
+    finish({ type: "agent_settled", timeout: true });
+  }, timeoutMs);
+  if (timer.unref) timer.unref();
+  try {
+    let model = member.model || null;
+    if (!model) {
+      const data = await detectAgents(false);
+      model = resolveAgentModel(agentId, data);
+    }
+    if (ctx.kind === "pi") {
+      const b = ctx.bridge;
+      if (model && model.id && model.id !== "default") {
+        const sm = await b.send({ type: "set_model", provider: model.provider || "", modelId: model.id }, 12000).catch(() => null);
+        if (sm && sm.success) b.currentModel = { provider: model.provider || "", id: model.id };
+      }
+      const prompt = userText;
+      const rec = await b.send({ type: "prompt", message: prompt }, timeoutMs);
+      if (!rec || !rec.success) {
+        errorMessage = (rec && rec.error) || "Pi 执行失败";
+        finish({ type: "agent_settled" });
+      }
+    } else {
+      const res = await startExternalPrompt(agentId, userText, { rt: ctx.rt, model });
+      if (!res || !res.success) {
+        errorMessage = (res && res.error) || (agentName + " 启动失败");
+        finish({ type: "agent_settled" });
+      }
+    }
+  } catch (err) {
+    errorMessage = errorMessage || String((err && err.message) || err);
+    finish({ type: "agent_settled" });
+  }
+  const out = await settled;
+  clearTimeout(timer);
+  if (parentG.currentAgents) parentG.currentAgents.delete(agentId);
+  if (out && out.rec && out.rec.type === "agent_settled") { /* already */ }
+  const rawMessage = out && out.finalMsg && typeof out.finalMsg === "object" ? out.finalMsg : null;
+  const rawBlocks = rawMessage && Array.isArray(rawMessage.content) ? rawMessage.content : [];
+  let thinking = "";
+  let hasRichContent = false;
+  for (const b of rawBlocks) {
+    if (!b || typeof b !== "object") continue;
+    if (b.type === "thinking") {
+      thinking += b.thinking || b.text || "";
+      if (b.thinking || b.text) hasRichContent = true;
+    } else if (b.type === "text") {
+      if (b.text) hasRichContent = true;
+    } else if (b.type === "image" || b.type === "audio" || b.type === "video" || b.type === "media" || b.type === "attachment" || b.type === "toolCall") {
+      hasRichContent = true;
+    }
+  }
+  const text = (rawMessage ? groupAssistantText(rawMessage) : "") || (out && out.liveText) || "";
+  if (out && out.errorMessage && !errorMessage) errorMessage = out.errorMessage;
+  if (!text && !errorMessage && !hasRichContent && !thinking) errorMessage = agentName + " 没有返回内容";
+  return { ok: !errorMessage, text, thinking, rawMessage, error: errorMessage };
+}
+function abortGroupMember(agentId) {
+  const ctx = groupContexts.get(agentId);
+  if (!ctx) return;
+  if (ctx.bridge) {
+    if (ctx.bridge.alive) {
+      try { ctx.bridge.sendNoWait({ type: "abort" }); } catch { /* ignore */ }
+    }
+    return;
+  }
+  if (ctx.rt) {
+    ctx.rt.aborted = true;
+    if (ctx.rt.remoteAbort) { try { ctx.rt.remoteAbort.abort(); } catch { /* ignore */ } }
+    if (ctx.rt.run) { try { ctx.rt.run.ac.abort(); } catch { /* ignore */ } }
+    if (ctx.rt.proc) killProcessTree(ctx.rt.proc);
+  }
+}
+function newGroupSession() {
+  if (groupRun && groupRun.running) {
+    try { abortGroupRun(groupRun); } catch { /* ignore */ }
+  }
+  shutdownGroupContexts();
+  groupSession = null;
+  groupSessionId = "";
+  groupRun = null;
+  persistState({ groupSessionId: null });
+  return { ok: true, type: "group", sessionId: null };
+}
+function abortGroupRun(g) {
+  if (!g) return;
+  g.aborted = true;
+  const ids = g.currentAgents ? Array.from(g.currentAgents) : [];
+  for (const id of ids) abortGroupMember(id);
+}
+function createGroupSessionObject(members, firstUser) {
+  const now = Date.now();
+  const obj = {
+    id: groupId("grp"),
+    title: historyShortText(firstUser, 60) || "群聊会话",
+    firstUser: firstUser || "",
+    members: members.map((m) => ({ agentId: m.agentId, name: groupMemberName(m.agentId), model: m.model || null })),
+    messages: [],
+    memberSessions: {},
+    createdAt: now,
+    updatedAt: now,
+  };
+  return obj;
+}
+async function runGroupTurn(body) {
+  const userText = String((body && body.message) || "");
+  if (!userText.trim()) return { ok: false, error: "缺少消息内容" };
+  if (groupRun && groupRun.running) return { ok: false, error: "群聊正在回复中，请等待完成或先停止" };
+  const data = await detectAgents(false);
+  let members = activeGroupMembers();
+  if (Array.isArray(body.members) && body.members.length) {
+    // 允许请求携带成员列表（仅保留可用智能体）
+    members = body.members.map((m) => normalizeGroupMember(m, data)).filter(Boolean);
+  } else {
+    // 过滤掉当前不可用的成员，保留其配置但跳过执行
+    members = members.map((m) => {
+      const norm = normalizeGroupMember(m, data);
+      return norm || m;
+    });
+  }
+  const availableMembers = members.filter((m) => {
+    const a = (data.agents || []).find((x) => x.id === m.agentId && x.available);
+    return !!a;
+  });
+  // @列表/定向范围：当前全部可用智能体（不仅限于已选中的群聊成员）；@未选中的智能体会在本轮临时加入回答。
+  const allAvailMembers = (data.agents || [])
+    .filter((a) => a && a.available)
+    .map((a) => availableMembers.find((m) => m.agentId === a.id) || normalizeGroupMember({ agentId: a.id }, data))
+    .filter(Boolean);
+  let sessionMembers = members.slice();
+  let contextMembers = availableMembers.slice();
+  // 支持 @成员 定向（@可出现在消息任意位置）：命中一个或多个成员时只让这些成员回答本轮，
+  // 并从发给成员的提示中移除 @成员 标记（保留其余文字）。
+  let targets = availableMembers;
+  let promptText = userText;
+  {
+    const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const hits = [];
+    let remainder = userText;
+    for (const m of allAvailMembers) {
+      const names = Array.from(new Set([groupMemberName(m.agentId), m.agentId].filter(Boolean))).sort((a, b) => b.length - a.length);
+      for (const nm of names) {
+        const re = new RegExp("@" + escRe(nm) + "(?=$|[\\s,，。.!！?？:：;；、])", "gi");
+        if (re.test(remainder)) {
+          hits.push(m);
+          remainder = remainder.replace(re, " ");
+          break;
+        }
+      }
+    }
+    if (hits.length) {
+      targets = hits;
+      for (const h of hits) {
+        if (!sessionMembers.some((m) => m.agentId === h.agentId)) sessionMembers.push(h);
+        if (!contextMembers.some((m) => m.agentId === h.agentId)) contextMembers.push(h);
+      }
+      const cleaned = remainder.replace(/[ \t]+/g, " ").trim();
+      if (cleaned) promptText = cleaned;
+    } else if (!availableMembers.length) {
+      return { ok: false, error: members.length ? "所选智能体当前都不可用" : "请先点击顶部智能体图标选择群聊成员，或输入 @智能体 直接对话" };
+    }
+  }
+  if (!groupSession) {
+    groupSession = createGroupSessionObject(sessionMembers, userText);
+    groupSessionId = groupSession.id;
+    persistState({ groupSessionId });
+  } else {
+    // 更新成员信息
+    groupSession.members = sessionMembers.map((m) => ({ agentId: m.agentId, name: groupMemberName(m.agentId), model: m.model || null }));
+    if (!groupSession.firstUser) groupSession.firstUser = userText;
+    if (!groupSession.title) groupSession.title = historyShortText(userText, 60) || "群聊会话";
+  }
+  const g = {
+    groupId: groupSession.id,
+    sessionId: groupSession.id,
+    round: groupId("r"),
+    running: true,
+    aborted: false,
+    currentAgents: new Set(),
+    onRecord: null,
+  };
+  groupRun = g;
+  const mode = savedState.groupMode === "parallel" ? "parallel" : "sequential";
+  const userMsg = { role: "user", content: [{ type: "text", text: userText }], ts: Date.now() };
+  groupSession.messages.push(userMsg);
+  groupSession.updatedAt = Date.now();
+  persistGroupSession();
+  // 本轮开始前的历史（并行模式下成员互相看不到本轮同时生成的回复；顺序模式实时包含前面成员已生成的回复）
+  const roundStartIndex = groupSession.messages.length - 1;
+  const priorTranscript = groupSession.messages.slice(0, roundStartIndex);
+  const shared = savedState.groupShareContext !== false;
+  const runOneMember = async (member, index) => {
+    if (g.aborted) return;
+    const agentId = member.agentId;
+    const agentName = groupMemberName(agentId);
+    let prompt = promptText;
+    if (shared) {
+      const prior = mode === "parallel"
+        ? priorTranscript
+        : groupSession.messages.slice(0, roundStartIndex).concat(groupSession.messages.slice(roundStartIndex + 1));
+      prompt = groupContextPrompt(promptText, prior, agentId, contextMembers, g.round);
+    }
+    // 把当前成员标记为进行中（供状态查询/界面显示）
+    if (!g.activeAgents) g.activeAgents = [];
+    g.activeAgents[index] = agentId;
+    emitGroupControl(Object.assign({}, g, { agentId, agentName }), { type: "agent_start" });
+    const result = await runGroupMember(g, member, prompt, priorTranscript, contextMembers);
+    g.activeAgents[index] = "";
+    // 记录该成员的原生会话 ID，便于 worker 重启/切换会话后继续各自上下文
+    try {
+      const mctx = groupContexts.get(agentId);
+      if (agentId === "pi" && mctx && mctx.bridge && !mctx.bridge.sessionId) {
+        const st = await mctx.bridge.send({ type: "get_state" }, 8000).catch(() => null);
+        if (st && st.success && st.data && st.data.sessionId) mctx.bridge.sessionId = st.data.sessionId;
+      }
+      const sid = mctx && (mctx.bridge ? mctx.bridge.sessionId : mctx.rt && mctx.rt.sessionId);
+      if (sid) {
+        if (!groupSession.memberSessions || typeof groupSession.memberSessions !== "object") groupSession.memberSessions = {};
+        groupSession.memberSessions[agentId] = sid;
+      }
+    } catch { /* ignore */ }
+    if (g.aborted) {
+      emitGroupControl(Object.assign({}, g, { agentId, agentName }), { type: "group_aborted", agent: agentId, agentName });
+      return;
+    }
+    // 保留成员原始回复内容块（与单聊一致的 thinking/text/toolCall/图片等），失败时使用错误信息。
+    let content = [];
+    if (result.ok && result.rawMessage && Array.isArray(result.rawMessage.content) && result.rawMessage.content.length) {
+      content = result.rawMessage.content;
+    } else if (result.ok) {
+      if (result.thinking) content.push({ type: "thinking", thinking: result.thinking });
+      if (result.text) content.push({ type: "text", text: result.text });
+    }
+    const msg = {
+      role: "assistant",
+      agentId,
+      agentName,
+      content,
+      ts: Date.now(),
+    };
+    if (result.rawMessage && result.rawMessage.stopReason) msg.stopReason = result.rawMessage.stopReason;
+    if (!result.ok) msg.errorMessage = result.error || result.rawMessage && result.rawMessage.errorMessage || "执行失败";
+    groupSession.messages.push(msg);
+    groupSession.updatedAt = Date.now();
+    persistGroupSession();
+    emitGroupControl(Object.assign({}, g, { agentId, agentName }), {
+      type: "group_message",
+      agent: agentId,
+      agentName,
+      message: msg,
+    });
+  };
+  // 立即返回，后台执行各成员回复
+  (async () => {
+    try {
+      if (mode === "parallel") {
+        await Promise.all(targets.map((member, idx) => runOneMember(member, idx)));
+      } else {
+        for (let idx = 0; idx < targets.length; idx++) {
+          if (g.aborted) break;
+          await runOneMember(targets[idx], idx);
+        }
+      }
+    } catch (err) {
+      emitGroupControl(g, { type: "group_error", message: String((err && err.message) || err) });
+    } finally {
+      g.running = false;
+      g.activeAgents = [];
+      emitGroupControl(g, { type: "group_done", aborted: !!g.aborted });
+      if (groupRun === g) groupRun = null;
+    }
+  })();
+  return { ok: true, type: "group", sessionId: groupSession.id, mode, targets: targets.map((m) => m.agentId) };
+}
+async function handleGroupCommand(body) {
+  switch (body.type) {
+    case "prompt":
+      return await runGroupTurn(body);
+    case "abort":
+      if (groupRun && groupRun.running) {
+        abortGroupRun(groupRun);
+        return { ok: true, data: { aborted: true } };
+      }
+      return { ok: true, data: { aborted: false } };
+    case "new_session":
+      return newGroupSession();
+    case "get_messages": {
+      const liveAgent = groupRun && groupRun.running ? (groupRun.activeAgents || []).find(Boolean) || "" : "";
+      return {
+        ok: true,
+        data: {
+          messages: groupSession ? groupSession.messages : [],
+          live: liveAgent ? { agentId: liveAgent, agentName: groupMemberName(liveAgent) } : null,
+          running: !!(groupRun && groupRun.running),
+          runningAgents: groupRun && groupRun.running ? (groupRun.activeAgents || []).filter(Boolean) : [],
+        },
+      };
+    }
+    case "get_state": {
+      const data = await detectAgents(false);
+      return { ok: true, data: { group: groupView(data), running: !!(groupRun && groupRun.running), currentAgent: groupRun ? ((groupRun.activeAgents || []).find(Boolean) || "") : "" } };
+    }
+    default:
+      return { ok: false, error: "群聊不支持命令：" + body.type };
+  }
+}
+
 /* ------------------------- HTTP 服务 ------------------------- */
 
+function safeTokenEqual(a, b) {
+  const x = Buffer.from(String(a == null ? "" : a), "utf8");
+  const y = Buffer.from(String(b == null ? "" : b), "utf8");
+  if (!x.length || x.length !== y.length) return false;
+  try { return timingSafeEqual(x, y); } catch { return false; }
+}
+function cookieValue(req, name) {
+  const raw = String((req.headers && req.headers.cookie) || "");
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx < 0) continue;
+    if (part.slice(0, idx).trim() !== name) continue;
+    const value = part.slice(idx + 1).trim();
+    try { return decodeURIComponent(value); } catch { return value; }
+  }
+  return "";
+}
+function hashToken(value) {
+  return createHash("sha256").update(String(value == null ? "" : value)).digest("hex");
+}
+function tokenCandidateOk(candidate) {
+  if (TOKEN) return safeTokenEqual(candidate, TOKEN);
+  const h = TOKEN_HASH.replace(/^sha256:/i, "").toLowerCase();
+  if (!h) return true;
+  return safeTokenEqual(hashToken(candidate), h);
+}
+function authCandidates(req, url) {
+  const h = String(req.headers.authorization || "");
+  return [
+    url.searchParams.get("token") || "",
+    h.startsWith("Bearer ") ? h.slice(7) : "",
+    req.headers["x-agent-web-token"] || req.headers["x-pi-token"] || "",
+    cookieValue(req, "agent_web_token"),
+  ];
+}
 function authOk(req, url) {
-  if (!TOKEN) return true;
-  const q = url.searchParams.get("token");
-  const h = req.headers.authorization || "";
-  const x = req.headers["x-agent-web-token"] || req.headers["x-pi-token"];
-  return q === TOKEN || h === "Bearer " + TOKEN || x === TOKEN;
+  if (!TOKEN && !TOKEN_HASH) return true;
+  return authCandidates(req, url).some((v) => v && tokenCandidateOk(v));
 }
 
 function sendJson(res, status, obj) {
@@ -5066,6 +6162,164 @@ async function readBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+async function handleRemotePrompt(req, res, url) {
+  if (!authOk(req, url)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (err) {
+    return sendJson(res, 400, { ok: false, error: "无效请求体: " + err.message });
+  }
+  if (!body || typeof body.message !== "string") {
+    return sendJson(res, 400, { ok: false, error: "缺少 message 字段" });
+  }
+  const agentId = String(body.agent || selectedAgent || "pi");
+  const text = body.message;
+  const requestedSession = typeof body.sessionId === "string" ? body.sessionId : "";
+  const data = await detectAgents(false);
+  const found = data.agents.find((x) => x.id === agentId && x.available);
+  if (!found) return sendJson(res, 404, { ok: false, error: "不可用的智能体：" + agentId });
+  if (runningAgentIds().includes(agentId)) {
+    return sendJson(res, 409, { ok: false, error: "该智能体正在运行，请稍后再试" });
+  }
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  res.write("retry: 2000\n\n");
+  let closed = false;
+  let done = false;
+  let sink = null;
+  const send = (obj) => {
+    if (closed || done) return;
+    try {
+      res.write("data: " + JSON.stringify(obj) + "\n\n");
+    } catch {
+      closed = true;
+    }
+  };
+  const hb = setInterval(() => send({ type: "ping" }), 20000);
+  if (hb.unref) hb.unref();
+  const finish = () => {
+    if (done) return;
+    done = true;
+    clearInterval(hb);
+    if (sink) remoteSinks.delete(sink);
+    try {
+      res.write("data: " + JSON.stringify({ type: "done" }) + "\n\n");
+      res.end();
+    } catch {
+      /* ignore */
+    }
+  };
+  sink = {
+    agent: agentId,
+    sessionId: requestedSession || null,
+    write: (rec) => {
+      if (done) return;
+      try {
+        res.write("data: " + JSON.stringify({ type: "record", record: rec }) + "\n\n");
+      } catch {
+        closed = true;
+      }
+      if (rec && rec.type === "agent_settled") finish();
+    },
+  };
+  remoteSinks.add(sink);
+  req.on("close", () => {
+    closed = true;
+    clearInterval(hb);
+    if (sink) remoteSinks.delete(sink);
+  });
+  try {
+    if (agentId === "pi") {
+      const b = requestedSession ? piBridgeForSession(requestedSession) : bridge;
+      if (b.busy) {
+        send({ type: "error", error: "Pi 正在运行，请稍后再试" });
+        finish();
+        return;
+      }
+      sink.sessionId = b.sessionId || requestedSession || null;
+      send({ type: "session", sessionId: sink.sessionId, agent: agentId, protocol: "agent-web/1" });
+      const r = await b.send({ type: "prompt", message: text }, 60000);
+      if (!r || !r.success) {
+        send({ type: "error", error: (r && r.error) || "Pi 发送失败" });
+        finish();
+      }
+      return;
+    }
+    const rt = agentRuntime[agentId] || ensureGenericRuntime(agentId);
+    if (!rt) {
+      send({ type: "error", error: "不支持的智能体：" + agentId });
+      finish();
+      return;
+    }
+    if (rt.proc || rt.run || rt.remoteAbort) {
+      send({ type: "error", error: "该智能体正在运行，请稍后再试" });
+      finish();
+      return;
+    }
+    if (requestedSession && rt.sessionId !== requestedSession) {
+      rt.sessionId = requestedSession;
+      rt.history = [];
+    }
+    sink.sessionId = rt.sessionId || null;
+    send({ type: "session", sessionId: rt.sessionId || null, agent: agentId, protocol: "agent-web/1" });
+    const r = await startExternalPrompt(agentId, text);
+    if (!r || !r.success) {
+      send({ type: "error", error: (r && r.error) || "启动远程运行失败" });
+      finish();
+      return;
+    }
+    if (rt.sessionId && rt.sessionId !== sink.sessionId) {
+      sink.sessionId = rt.sessionId;
+      send({ type: "session", sessionId: rt.sessionId, agent: agentId, protocol: "agent-web/1" });
+    }
+  } catch (err) {
+    send({ type: "error", error: String((err && err.message) || err) });
+    finish();
+  }
+}
+async function testAgentInvocation(agentId) {
+  await detectAgents(true);
+  const data = agentCache.data || { agents: [] };
+  const a = (data.agents || []).find((x) => x.id === agentId);
+  if (!a) return { ok: false, agent: agentId, error: "未找到智能体：" + agentId };
+  const spec = GENERIC_SPECS.get(agentId) || null;
+  const t0 = Date.now();
+  if (spec && spec.kind === "remote") {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      if (spec.protocol === "openai") {
+        const res = await fetch(spec.url + "/v1/models", { headers: remoteAuthHeaders(spec), signal: ctrl.signal });
+        return { ok: res.ok, agent: agentId, status: res.status, ms: Date.now() - t0, error: res.ok ? "" : "HTTP " + res.status };
+      }
+      const res = await fetch(spec.url + "/api/agents", { headers: remoteAuthHeaders(spec), signal: ctrl.signal });
+      let detail = "";
+      if (!res.ok) detail = (await res.text().catch(() => "")).slice(0, 300);
+      return { ok: res.ok, agent: agentId, status: res.status, ms: Date.now() - t0, error: res.ok ? "" : "HTTP " + res.status + (detail ? "：" + detail : "") };
+    } catch (err) {
+      return { ok: false, agent: agentId, ms: Date.now() - t0, error: String((err && err.message) || err) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (!a.bin) return { ok: false, agent: agentId, error: "未解析到可执行文件路径" };
+  const r = await execCapture(a.bin, ["--version"], { timeout: 5000 });
+  const outText = String(r.out || r.err || "").trim().slice(0, 300);
+  const ok = r.ok === true || r.code === 0;
+  return {
+    ok,
+    agent: agentId,
+    bin: a.bin,
+    ms: Date.now() - t0,
+    version: ok ? outText.split(/\r?\n/)[0] || "" : "",
+    error: ok ? "" : String(r.error === true ? r.err || "启动失败" : r.error || r.err || "退出码 " + r.code).slice(0, 400),
+  };
+}
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://localhost");
@@ -5147,6 +6401,115 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, await getAgentsPayload(url.searchParams.get("refresh") === "1"));
     }
 
+    if (req.method === "GET" && path === "/api/me") {
+      if (!authOk(req, url)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+      return sendJson(res, 200, {
+        ok: true,
+        id: USER_ID,
+        name: USER_NAME,
+        multiUser: process.env.AGENT_WEB_MULTI_USER === "1" || USER_ID !== "local",
+        workspace: WORKSPACE_REAL,
+        tokenRequired: !!(TOKEN || TOKEN_HASH),
+      });
+    }
+
+    if (req.method === "POST" && path === "/api/login") {
+      let body = {};
+      try { body = await readBody(req); } catch { body = {}; }
+      const token = String((body && body.token) || "");
+      if ((TOKEN || TOKEN_HASH) && !tokenCandidateOk(token)) {
+        return sendJson(res, 401, { ok: false, error: "令牌无效" });
+      }
+      const cookieValueToSet = token || TOKEN;
+      const cookie = "agent_web_token=" + encodeURIComponent(cookieValueToSet) + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000" +
+        (req.socket && req.socket.encrypted ? "; Secure" : String(req.headers["x-forwarded-proto"] || "") === "https" ? "; Secure" : "");
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Set-Cookie": cookie,
+      });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && path === "/api/logout") {
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Set-Cookie": "agent_web_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+      });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "GET" && path === "/api/agents/remote") {
+      if (!authOk(req, url)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+      reloadGenericSpecs();
+      const agents = Array.from(GENERIC_SPECS.values())
+        .filter((s) => s.kind === "remote")
+        .map((s) => ({
+          id: s.id,
+          name: s.name,
+          kind: "remote",
+          protocol: s.protocol,
+          url: s.url,
+          remoteAgent: s.remoteAgent || "",
+          model: s.model || "",
+          models: s.models,
+          timeoutSeconds: s.timeoutSeconds,
+          description: s.description,
+          hasToken: !!s.token,
+        }));
+      return sendJson(res, 200, { ok: true, agents });
+    }
+
+    if (req.method === "POST" && path === "/api/agents/remote") {
+      if (!authOk(req, url)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+      let body;
+      try { body = await readBody(req); } catch (err) { return sendJson(res, 400, { ok: false, error: "无效请求体: " + err.message }); }
+      if (!body || typeof body !== "object") return sendJson(res, 400, { ok: false, error: "无效配置" });
+      let id = String(body.id || body.name || "").trim().replace(/[\\/:*?"<>|\s]+/g, "-").slice(0, 48);
+      if (!id) return sendJson(res, 400, { ok: false, error: "缺少智能体名称或 ID" });
+      if (!String(body.url || body.base_url || body.baseUrl || "").trim()) {
+        return sendJson(res, 400, { ok: false, error: "缺少远程地址 url" });
+      }
+      const raw = Object.assign({}, body, { id, kind: "remote", source: "远程配置" });
+      if (!raw.name) raw.name = id;
+      raw.token = String(raw.token || raw.api_key || raw.apiKey || "").trim();
+      const normalized = normalizeAgentSpec(raw, "远程配置");
+      if (!normalized) return sendJson(res, 400, { ok: false, error: "无效的远程智能体配置" });
+      const list = readAgentConfigRaw();
+      const idx = list.findIndex((x) => x && x.id === id);
+      if (idx >= 0) list[idx] = raw;
+      else list.push(raw);
+      writeAgentConfigRaw(list);
+      reloadGenericSpecs();
+      await detectAgents(true);
+      const payload = await getAgentsPayload(false);
+      return sendJson(res, 200, { ok: true, id, agent: payload.agents.find((a) => a.id === id) || null });
+    }
+
+    if (req.method === "DELETE" && path === "/api/agents/remote") {
+      if (!authOk(req, url)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+      const id = url.searchParams.get("id") || "";
+      if (!id) return sendJson(res, 400, { ok: false, error: "缺少 id" });
+      const list = readAgentConfigRaw();
+      const next = list.filter((x) => !(x && x.id === id));
+      writeAgentConfigRaw(next);
+      reloadGenericSpecs();
+      await detectAgents(true);
+      return sendJson(res, 200, { ok: true, id });
+    }
+
+    if (req.method === "POST" && path === "/api/agents/test") {
+      if (!authOk(req, url)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+      let body;
+      try { body = await readBody(req); } catch (err) { return sendJson(res, 400, { ok: false, error: "无效请求体: " + err.message }); }
+      const agentId = String((body && body.agent) || (body && body.id) || "");
+      if (!agentId) return sendJson(res, 400, { ok: false, error: "缺少 agent 字段" });
+      return sendJson(res, 200, await testAgentInvocation(agentId));
+    }
+
     if (req.method === "GET" && path === "/api/history/sessions") {
       if (!authOk(req, url)) return sendJson(res, 401, { error: "unauthorized" });
       try {
@@ -5212,6 +6575,59 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (req.method === "POST" && path === "/api/remote/prompt") {
+      return await handleRemotePrompt(req, res, url);
+    }
+
+    if (req.method === "GET" && path === "/api/groups") {
+      if (!authOk(req, url)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+      const data = await detectAgents(false);
+      return sendJson(res, 200, groupView(data));
+    }
+
+    if (req.method === "POST" && path === "/api/groups/members") {
+      if (!authOk(req, url)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+      let body;
+      try {
+        body = await readBody(req);
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: "无效请求体: " + err.message });
+      }
+      if (!body || typeof body !== "object" || !Array.isArray(body.members)) {
+        return sendJson(res, 400, { ok: false, error: "缺少 members 字段" });
+      }
+      const data = await detectAgents(false);
+      const members = [];
+      const seen = new Set();
+      for (const item of body.members) {
+        const m = normalizeGroupMember(item, data);
+        if (!m || seen.has(m.agentId)) continue;
+        seen.add(m.agentId);
+        members.push(m);
+      }
+      savedState = Object.assign({}, savedState, { groupMembers: members });
+      if (typeof body.shareContext === "boolean") savedState.groupShareContext = body.shareContext;
+      const mode = body.mode === "parallel" ? "parallel" : body.mode === "sequential" ? "sequential" : (savedState.groupMode === "parallel" ? "parallel" : "sequential");
+      savedState.groupMode = mode;
+      persistState({ groupMembers: members, groupShareContext: savedState.groupShareContext !== false, groupMode: mode });
+      return sendJson(res, 200, groupView(data));
+    }
+
+    if (req.method === "POST" && path === "/api/group/command") {
+      if (!authOk(req, url)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+      let body;
+      try {
+        body = await readBody(req);
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: "无效请求体: " + err.message });
+      }
+      if (!body || typeof body !== "object" || typeof body.type !== "string") {
+        return sendJson(res, 400, { ok: false, error: "缺少 type 字段" });
+      }
+      const out = body.type === "prompt" ? await runGroupTurn(body) : await handleGroupCommand(body);
+      return sendJson(res, out && out.ok ? 200 : 400, out);
+    }
+
     if (req.method === "POST" && path === "/api/command") {
       if (!authOk(req, url)) return sendJson(res, 401, { error: "unauthorized" });
       let body;
@@ -5223,8 +6639,15 @@ const server = http.createServer(async (req, res) => {
       if (!body || typeof body !== "object" || typeof body.type !== "string") {
         return sendJson(res, 400, { error: "缺少 type 字段" });
       }
-      if (selectedAgent !== "pi") {
-        return sendJson(res, 200, await handleExternalCommand(selectedAgent, body));
+      const targetAgent = typeof body.agent === "string" && body.agent ? body.agent : selectedAgent;
+      if (body.type === "prompt") {
+        const running = runningAgentIds();
+        if (!running.includes(targetAgent) && running.length >= MAX_CONCURRENT_PROMPTS) {
+          return sendJson(res, 429, { ok: false, error: "并发对话已达上限（" + MAX_CONCURRENT_PROMPTS + "），请等待其他会话完成" });
+        }
+      }
+      if (targetAgent !== "pi") {
+        return sendJson(res, 200, await handleExternalCommand(targetAgent, body));
       }
       if (body.type === "new_session") {
         return sendJson(res, 200, newPiSession());
@@ -5347,7 +6770,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && (path === "/preview" || path.startsWith("/preview/"))) {
       let rest = path.slice("/preview".length);
-      if (TOKEN) {
+      if (TOKEN || TOKEN_HASH) {
         const match = rest.match(/^\/([^/]+)(\/.*)?$/);
         let key = "";
         if (match) {
@@ -5357,9 +6780,9 @@ const server = http.createServer(async (req, res) => {
             key = "";
           }
         }
-        if (match && key === TOKEN) {
+        if (match && tokenCandidateOk(key)) {
           rest = match[2] || "";
-        } else if (!previewCookieOk(req)) {
+        } else if (!previewCookieOk(req) && !authOk(req, url)) {
           return sendJson(res, 401, { error: "unauthorized" });
         }
       }
@@ -5380,7 +6803,7 @@ const server = http.createServer(async (req, res) => {
       path !== "/favicon.ico" &&
       !path.startsWith("/api/") &&
       !path.startsWith("/preview") &&
-      (!TOKEN || previewCookieOk(req))
+      (!(TOKEN || TOKEN_HASH) || previewCookieOk(req) || authOk(req, url))
     ) {
       let rel;
       try {
@@ -5492,7 +6915,18 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;background:var(--panel2);
 .toolcard pre{max-height:min(260px,40vh);overflow:auto}
 .toolcard .targs{margin:6px 0}
 .err{color:var(--danger);font-size:.85rem;margin-top:6px}
-footer{border-top:1px solid var(--line);background:var(--panel);padding:clamp(8px,2vw,10px) clamp(8px,2.5vw,12px);padding-bottom:calc(clamp(8px,2vw,10px) + env(safe-area-inset-bottom))}
+footer{position:relative;border-top:1px solid var(--line);background:var(--panel);padding:clamp(8px,2vw,10px) clamp(8px,2.5vw,12px);padding-bottom:calc(clamp(8px,2vw,10px) + env(safe-area-inset-bottom))}
+.mention-popup{position:absolute;left:clamp(8px,2.5vw,12px);right:clamp(8px,2.5vw,12px);bottom:calc(100% + 6px);max-height:min(42dvh,280px);overflow-y:auto;-webkit-overflow-scrolling:touch;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 -10px 36px rgba(0,0,0,.35);z-index:120;padding:5px;display:flex;flex-direction:column;gap:3px}
+.mention-popup[hidden]{display:none}
+.mention-title{font-size:.7rem;color:var(--sub);padding:4px 8px 2px}
+.mention-item{display:flex;align-items:center;gap:8px;width:100%;text-align:left;background:transparent;border:1px solid transparent;border-radius:9px;color:var(--txt);padding:7px 9px;font-size:.86rem;min-height:42px}
+.mention-item .mention-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mention-item .mention-id{font-size:.68rem;color:var(--sub);flex-shrink:0}
+.mention-item.active,.mention-item:hover{background:color-mix(in srgb,var(--accent) 14%,transparent);border-color:var(--accent)}
+.mention-item.on .mention-name{font-weight:600}
+.mention-item .mention-id{max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mention-empty{color:var(--sub);font-size:.78rem;text-align:center;padding:12px 10px;line-height:1.6}
+@media (max-width:700px){.mention-item{min-height:46px;font-size:.9rem}}
 .input-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:end}
 #input{width:100%;resize:none;background:var(--panel2);border:1px solid var(--line);border-radius:12px;color:var(--txt);padding:10px 12px;font-size:.95rem;font-family:inherit;line-height:1.5;max-height:160px;outline:none;min-width:0}
 #input:focus{border-color:var(--accent)}
@@ -5508,6 +6942,60 @@ footer{border-top:1px solid var(--line);background:var(--panel);padding:clamp(8p
 .dialog textarea,.dialog input{width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:10px;color:var(--txt);padding:10px;font-family:inherit;font-size:.95rem;margin-bottom:12px}
 .dialog textarea{min-height:110px;resize:vertical}
 .dialog .row{display:flex;gap:8px;justify-content:flex-end}
+
+/* ---------- 群聊 ---------- */
+.mode-toggle{display:inline-flex;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:2px;flex-shrink:0}
+.mode-btn{background:transparent;color:var(--sub);padding:5px 9px;border-radius:8px;font-size:.78rem;line-height:1.2}
+.mode-btn.active{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;font-weight:600}
+.hd-pickers select[hidden]{display:none}
+.group-bar{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap;justify-content:flex-end}
+.group-bar[hidden]{display:none}
+.group-chip-btn{background:var(--panel2);border:1px solid var(--line);color:var(--sub);padding:6px 9px;border-radius:10px;font-size:.78rem;flex-shrink:0}
+.group-chip-btn:hover{border-color:var(--accent);color:var(--txt)}
+.group-chips{display:flex;gap:5px;flex-wrap:wrap;min-width:0;justify-content:flex-end}
+.group-chip{display:inline-flex;align-items:center;gap:5px;background:var(--panel2);border:1.5px solid var(--line);border-radius:99px;padding:2px 10px 2px 4px;font-size:.8rem;color:var(--txt);white-space:nowrap;cursor:pointer;min-height:32px;opacity:.72;transition:.15s}
+.group-chip:hover{opacity:1;border-color:var(--accent)}
+.group-chip.on{opacity:1;border-color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,var(--panel2));font-weight:600;box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 25%,transparent)}
+.group-chip .agent-avatar{width:24px;height:24px;font-size:.72rem}
+.group-chip .gorder-num{font-size:.64rem;color:var(--accent);font-weight:700;margin-left:1px}
+.agent-avatar{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;color:#fff;font-size:.62rem;font-weight:700;flex-shrink:0}
+.group-status{color:var(--sub);font-size:.75rem;margin-bottom:6px}
+.group-status[hidden]{display:none}
+.msg.assistant.group-msg{flex-direction:column;align-items:flex-start;gap:4px}
+.msg-agent{display:inline-flex;align-items:center;gap:6px;font-size:.74rem;color:var(--sub);font-weight:600}
+.group-dialog{background:var(--panel);border:1px solid var(--line);border-radius:16px;width:100%;max-width:720px;height:auto;max-height:calc(100dvh - 20px);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.4)}
+.group-body{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:10px;padding:12px 14px;overflow-y:auto;-webkit-overflow-scrolling:touch}
+.group-body label{display:flex;flex-direction:column;gap:4px;font-size:.78rem;color:var(--sub)}
+.group-body input[type="text"],.group-body input:not([type]),.group-body select{background:var(--panel2);border:1px solid var(--line);border-radius:10px;color:var(--txt);padding:9px 10px;font-size:.88rem;font-family:inherit;min-height:38px}
+.group-sec-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.group-sec-head .mgr-section-title{margin:0}
+#groupMembers{display:flex;flex-direction:column;gap:6px}
+.gmember-row{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:12px;background:var(--panel2);flex-wrap:wrap}
+.gmember-row.on{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 8%,var(--panel2))}
+.gmember-row .gname{font-size:.86rem;color:var(--txt);display:inline-flex;align-items:center;gap:8px;min-width:120px;flex:1 1 120px;flex-direction:row!important;cursor:pointer}
+.gmember-row .gname input[type="checkbox"]{width:18px;height:18px;accent-color:var(--accent);flex-shrink:0;margin:0}
+.gmember-row select{font-size:.78rem;padding:5px 8px;max-width:220px;min-height:34px;flex:0 1 auto}
+.gmember-row .gorder{display:inline-flex;gap:4px;align-items:center}
+.gmember-row .gorder button{padding:4px 9px;font-size:.78rem;background:var(--panel);border:1px solid var(--line);color:var(--txt);border-radius:8px;min-width:30px;min-height:30px}
+.group-foot{flex-shrink:0;display:flex;gap:8px;justify-content:flex-end;align-items:center;padding:10px 14px;padding-bottom:calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--line);background:var(--panel)}
+.group-foot button{min-height:42px}
+.group-foot #groupSave{flex:1 1 auto;max-width:260px}
+.group-opt{flex-direction:row!important;align-items:center;gap:8px!important;color:var(--txt)!important}
+.group-opt input{width:18px;height:18px;accent-color:var(--accent);margin:0}
+@media (max-width:700px){
+  .hist-modal{padding:8px}
+  .hd-pickers{flex-wrap:wrap}
+  .group-bar{justify-content:flex-start;width:100%}
+  .group-chips{justify-content:flex-start}
+  .group-chip{min-height:36px;font-size:.82rem}
+  .group-dialog{max-width:100%;height:calc(100dvh - 16px);max-height:calc(100dvh - 16px);border-radius:14px}
+  .group-body{padding:10px 12px}
+  .gmember-row{padding:8px;gap:6px}
+  .gmember-row .gname{flex:1 1 100%}
+  .gmember-row select{flex:1 1 auto;max-width:none}
+  .group-foot{padding:10px 12px;padding-bottom:calc(10px + env(safe-area-inset-bottom))}
+  .group-foot #groupSave{max-width:none}
+}
 .hist-modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:14px;z-index:170}
 .hist-dialog{background:var(--panel);border:1px solid var(--line);border-radius:16px;width:100%;max-width:980px;height:min(84dvh,780px);max-height:calc(100dvh - 20px);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.4)}
 .hist-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);flex-shrink:0}
@@ -5704,6 +7192,61 @@ footer{border-top:1px solid var(--line);background:var(--panel);padding:clamp(8p
   *,*::before,*::after{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important}
 }
 
+/* ---------- 多用户 / 智能体管理 / 视觉增强 ---------- */
+body{background:radial-gradient(1200px 600px at 12% -10%,color-mix(in srgb,var(--accent) 14%,transparent),transparent 60%),var(--bg)}
+header{backdrop-filter:blur(12px);background:color-mix(in srgb,var(--panel) 88%,transparent);box-shadow:0 1px 0 var(--line),0 8px 24px rgba(0,0,0,.12)}
+.logo{box-shadow:0 6px 18px color-mix(in srgb,var(--accent) 38%,transparent)}
+button.ghost:hover{background:color-mix(in srgb,var(--accent) 10%,var(--panel2));transform:translateY(-1px)}
+button.primary,.tiny.primary{box-shadow:0 6px 16px color-mix(in srgb,var(--accent) 32%,transparent)}
+button.primary:hover{filter:brightness(1.06);transform:translateY(-1px)}
+button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+select:hover{border-color:var(--accent)}
+.ai-bubble{box-shadow:0 4px 18px rgba(0,0,0,.14)}
+.user-bubble{box-shadow:0 4px 16px color-mix(in srgb,var(--accent) 26%,transparent)}
+.user-chip{display:inline-flex;align-items:center;gap:6px;background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:99px;padding:5px 10px 5px 5px;font-size:.78rem;max-width:150px;min-height:36px}
+.user-chip .avatar{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;font-weight:700;font-size:.72rem;flex-shrink:0}
+.user-chip .uname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lbl-icon{display:none}
+.login-overlay{position:fixed;inset:0;z-index:300;display:flex;align-items:center;justify-content:center;padding:18px;background:radial-gradient(900px 500px at 50% 0%,color-mix(in srgb,var(--accent) 22%,transparent),transparent 65%),var(--bg)}
+.login-card{width:100%;max-width:400px;background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:26px 22px;box-shadow:0 24px 80px rgba(0,0,0,.45)}
+.login-card .logo{width:46px;height:46px;font-size:1.2rem;margin:0 auto 12px}
+.login-card h2{margin:0 0 6px;text-align:center;font-size:1.15rem}
+.login-card p{margin:0 0 18px;text-align:center;color:var(--sub);font-size:.82rem;line-height:1.6}
+.login-card input{width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:12px;color:var(--txt);padding:12px 14px;font-size:1rem;margin-bottom:12px}
+.login-card button{width:100%;min-height:44px;font-size:.92rem}
+.login-error{color:var(--danger);font-size:.78rem;min-height:18px;text-align:center;margin-bottom:6px}
+.mgr-dialog{background:var(--panel);border:1px solid var(--line);border-radius:18px;width:100%;max-width:760px;max-height:calc(100dvh - 24px);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 80px rgba(0,0,0,.45)}
+.mgr-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line);flex-shrink:0}
+.mgr-head b{font-size:.98rem}
+.mgr-body{flex:1;min-height:0;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:14px}
+.mgr-section-title{font-size:.78rem;font-weight:700;color:var(--sub);letter-spacing:.04em;margin:2px 0 6px}
+.mgr-agent{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--panel2);margin-bottom:8px;flex-wrap:wrap}
+.mgr-agent .info{flex:1 1 200px;min-width:0}
+.mgr-agent .info b{display:block;font-size:.86rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mgr-agent .info small{display:block;color:var(--sub);font-size:.7rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px}
+.mgr-badge{display:inline-block;font-size:.66rem;padding:1px 7px;border-radius:99px;border:1px solid var(--line);color:var(--sub);margin-left:4px;vertical-align:middle}
+.mgr-badge.remote{color:var(--accent2);border-color:color-mix(in srgb,var(--accent2) 45%,var(--line))}
+.mgr-badge.err{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 45%,var(--line))}
+.mgr-err{flex-basis:100%;color:var(--danger);font-size:.7rem;overflow-wrap:anywhere}
+.mgr-form{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px;border:1px dashed var(--line);border-radius:14px;background:color-mix(in srgb,var(--panel2) 55%,var(--panel))}
+.mgr-form label{display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:var(--sub);min-width:0}
+.mgr-form label.wide{grid-column:1 / -1}
+.mgr-form input,.mgr-form select{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:9px;color:var(--txt);padding:8px 10px;font-size:.84rem;min-height:38px}
+.mgr-form .row{grid-column:1 / -1;display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+.mgr-muted{color:var(--sub);font-size:.76rem;line-height:1.6}
+@media (max-width:700px){
+  .mgr-form{grid-template-columns:1fr}
+  .mgr-dialog{max-height:94dvh;border-radius:16px}
+  .user-chip .uname{display:none}
+  .user-chip{padding:4px;min-width:36px;justify-content:center}
+  .login-card{padding:22px 18px}
+  .login-overlay{padding:12px}
+}
+@media (max-width:560px){
+  .lbl-full{display:none}
+  .lbl-icon{display:inline}
+  .hd-actions button{padding:7px 9px;min-width:36px;min-height:36px}
+}
 /* ---------- Temml MathML 样式（MIT） ---------- */
 math {
   font-family: "Cambria Math", 'STIXTwoMath-Regular', 'NotoSansMath-Regular', math;
@@ -6076,14 +7619,24 @@ body {
     </div>
     <div class="hd-pickers">
       <span id="dot" class="dot" title="连接状态"></span>
+      <div class="mode-toggle" role="tablist" aria-label="对话模式">
+        <button id="modeSingle" class="mode-btn active" type="button" title="单智能体对话">单聊</button>
+        <button id="modeGroup" class="mode-btn" type="button" title="多智能体群聊">群聊</button>
+      </div>
       <select id="agent" title="选择智能体" aria-label="选择智能体"></select>
       <select id="model" title="选择大模型" aria-label="选择大模型"></select>
       <button id="detectBtn" class="icon-btn" type="button" title="重新探测本机智能体" aria-label="重新探测本机智能体">⟳</button>
+      <div id="groupBar" class="group-bar" hidden>
+        <div id="groupChips" class="group-chips" role="group" aria-label="点击智能体图标选择群聊成员"></div>
+        <button id="groupBtn" class="group-chip-btn" type="button" title="群聊设置（顺序 / 模型 / 发言方式）" aria-label="群聊设置">⚙ 设置</button>
+      </div>
     </div>
     <div class="hd-actions">
-      <button id="historyBtn" class="ghost" type="button" title="历史会话记录">历史</button>
-      <button id="newBtn" class="ghost" type="button" title="新建会话">新会话</button>
-      <button id="filesBtn" class="ghost" type="button" title="显示/隐藏工作区文件">文件</button>
+      <button id="agentMgrBtn" class="ghost" type="button" title="智能体管理（本机 / 远程）"><span class="lbl-full">智能体</span><span class="lbl-icon">🤖</span></button>
+      <button id="historyBtn" class="ghost" type="button" title="历史会话记录"><span class="lbl-full">历史</span><span class="lbl-icon">🕘</span></button>
+      <button id="newBtn" class="ghost" type="button" title="新建会话"><span class="lbl-full">新会话</span><span class="lbl-icon">＋</span></button>
+      <button id="filesBtn" class="ghost" type="button" title="显示/隐藏工作区文件"><span class="lbl-full">文件</span><span class="lbl-icon">📁</span></button>
+      <button id="userBtn" class="user-chip" type="button" title="当前用户"><span id="userAvatar" class="avatar">U</span><span id="userName" class="uname">…</span></button>
     </div>
   </header>
   <div id="offline" class="offline" hidden>
@@ -6097,6 +7650,8 @@ body {
         <div id="messages"></div>
       </main>
       <footer>
+        <div id="mentionPopup" class="mention-popup" hidden></div>
+        <div id="groupStatus" class="group-status" hidden></div>
         <div id="queueHint" class="hint" hidden></div>
         <div class="input-row">
           <textarea id="input" rows="1" placeholder="给 Pi 发消息…（Enter 发送，Shift+Enter 换行）"></textarea>
@@ -6163,30 +7718,138 @@ body {
     </div>
   </div>
 </div>
+<div id="loginOverlay" class="login-overlay" hidden>
+  <div class="login-card" role="dialog" aria-modal="true" aria-label="登录">
+    <div class="logo">AI</div>
+    <h2>登录智能体控制台</h2>
+    <p>输入管理员分配的访问令牌。令牌只保存在 HttpOnly Cookie 中，不会写入页面地址。</p>
+    <div id="loginError" class="login-error"></div>
+    <input id="loginToken" type="password" autocomplete="current-password" placeholder="访问令牌">
+    <button id="loginBtn" class="primary" type="button">登录</button>
+  </div>
+</div>
+<div id="agentMgrModal" class="hist-modal" hidden>
+  <div class="mgr-dialog" role="dialog" aria-modal="true" aria-label="智能体管理">
+    <div class="mgr-head">
+      <b>智能体管理</b>
+      <div style="display:flex;gap:6px">
+        <button id="mgrRefresh" class="tiny" type="button">重新探测</button>
+        <button id="mgrClose" class="ghost" type="button">关闭</button>
+      </div>
+    </div>
+    <div class="mgr-body">
+      <div>
+        <div class="mgr-section-title">已发现 / 已配置的智能体</div>
+        <div id="mgrList"><div class="mgr-muted">加载中…</div></div>
+      </div>
+      <div>
+        <div class="mgr-section-title">添加远程智能体</div>
+        <div class="mgr-form">
+          <label>显示名称<input id="mgrName" placeholder="例如：实验室 Claude"></label>
+          <label>标识 ID（可选）<input id="mgrId" placeholder="例如：lab-claude"></label>
+          <label>协议
+            <select id="mgrProtocol">
+              <option value="agent-web">agent-web（另一台 agent-web 实例）</option>
+              <option value="openai">OpenAI 兼容（/v1/chat/completions）</option>
+            </select>
+          </label>
+          <label>超时秒数<input id="mgrTimeout" type="number" min="1" max="3600" value="600"></label>
+          <label class="wide">远程地址 URL<input id="mgrUrl" placeholder="http://192.168.1.20:8090"></label>
+          <label>访问令牌<input id="mgrToken" type="password" placeholder="远程实例的令牌（可选）"></label>
+          <label>远端智能体 ID（agent-web 协议）<input id="mgrRemoteAgent" placeholder="例如：claude / pi；留空取首个可用"></label>
+          <label>模型（OpenAI 协议）<input id="mgrModel" placeholder="例如：gpt-4o-mini"></label>
+          <label class="wide">描述<input id="mgrDesc" placeholder="可选备注"></label>
+          <div class="row">
+            <button id="mgrReset" class="ghost" type="button">清空</button>
+            <button id="mgrSave" class="primary" type="button">保存并探测</button>
+          </div>
+        </div>
+        <div class="mgr-muted" style="margin-top:8px">远程智能体配置保存在当前用户自己的 agents.json 中，并以流式方式把远程输出转发到本页。</div>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="groupModal" class="hist-modal" hidden>
+  <div class="group-dialog" role="dialog" aria-modal="true" aria-label="群聊设置">
+    <div class="hist-head">
+      <b>群聊设置</b>
+      <div style="display:flex;gap:6px">
+        <button id="groupClose" class="ghost" type="button">关闭</button>
+      </div>
+    </div>
+    <div class="group-body">
+      <label>群聊名称<input id="groupName" type="text" maxlength="40" placeholder="例如：方案评审组"></label>
+      <div class="group-sec-head">
+        <span class="mgr-section-title">选择成员（勾选顺序即发言顺序）</span>
+        <span id="groupSelInfo" class="mgr-muted">已选 0 个</span>
+      </div>
+      <div id="groupMembers"></div>
+      <label>发言方式
+        <select id="groupMode">
+          <option value="sequential">顺序依次发言（每个成员回答一次，后发言的成员可看到前面成员的回复）</option>
+          <option value="parallel">并行同时回答（所有成员同时回复，互相看不到本轮对方回复）</option>
+        </select>
+      </label>
+      <label class="group-opt"><input id="groupShare" type="checkbox" checked> 成员共享群聊上下文（后发言的成员可以看到前面成员的回复）</label>
+    </div>
+    <div class="group-foot">
+      <button id="groupDeleteMembers" class="ghost" type="button">清空成员</button>
+      <button id="groupSave" class="primary" type="button">保存并进入群聊</button>
+    </div>
+  </div>
+</div>
 <div id="toast" hidden></div>
 <script>
 "use strict";
 var $ = function (s) { return document.querySelector(s); };
-var TOKEN = new URLSearchParams(location.search).get("token") || sessionStorage.getItem("pi_token") || "";
+// 兼容旧的 ?token= 链接与会话内令牌：先兑换成 HttpOnly Cookie，再清掉 URL 中的令牌，
+// 避免令牌残留在地址栏、浏览历史、Referer 或 sessionStorage 中。
+var LEGACY_TOKEN = new URLSearchParams(location.search).get("token") || sessionStorage.getItem("pi_token") || "";
+var TOKEN = "";
 var TEMML_B64 = "__TEMML_B64__";
-if (TOKEN) sessionStorage.setItem("pi_token", TOKEN);
+if (LEGACY_TOKEN) {
+  try { sessionStorage.removeItem("pi_token"); } catch (e) {}
+}
+async function adoptLegacyToken() {
+  if (!LEGACY_TOKEN) return;
+  try {
+    var res = await fetch("/api/login", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: LEGACY_TOKEN })
+    });
+    if (res.ok && location.search.indexOf("token=") >= 0) {
+      try {
+        var u = new URL(location.href);
+        u.searchParams.delete("token");
+        history.replaceState(null, "", u.pathname + (u.search || "") + (u.hash || ""));
+      } catch (e) {}
+    }
+  } catch (e) {}
+}
+var CURRENT_USER = null;
+var LOGIN_SHOWN = false;
 
 function apiUrl(path) {
-  if (!TOKEN) return path;
-  return path + (path.indexOf("?") >= 0 ? "&" : "?") + "token=" + encodeURIComponent(TOKEN);
+  return path;
 }
 async function rpc(cmd) {
   var res;
   try {
     res = await fetch(apiUrl("/api/command"), {
       method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cmd)
     });
   } catch (e) {
     throw new Error("无法连接 B 端服务：" + (e.message || e));
   }
-  if (res.status === 401) throw new Error("需要访问令牌（AGENT_WEB_TOKEN）");
+  if (res.status === 401) {
+    showLogin("需要访问令牌");
+    throw new Error("需要访问令牌（AGENT_WEB_TOKEN）");
+  }
   return res.json();
 }
 
@@ -6913,11 +8576,13 @@ function renderMessage(msg) {
     toolCard(msg.toolCallId, msg.toolName, null, resultText(msg.content), msg.isError ? "失败" : "完成", !!msg.isError);
     return;
   }
-  var row = el("div", "msg " + msg.role);
+  var isGroupMsg = msg.role === "assistant" && !!(msg.agentId || msg.agentName);
+  var row = el("div", "msg " + msg.role + (isGroupMsg ? " group-msg" : ""));
   if (msg.role === "user") {
     row.innerHTML = '<div class="bubble user-bubble">' + contentBlocks(msg.content) + "</div>";
   } else if (msg.role === "assistant") {
-    row.innerHTML = '<div class="bubble ai-bubble">' + assistantHtml(msg) + "</div>";
+    var badgeHtml = isGroupMsg ? '<div class="msg-agent">' + agentBadgeHtml(msg.agentId || "", msg.agentName || histAgentName(msg.agentId || "")) + "</div>" : "";
+    row.innerHTML = badgeHtml + '<div class="bubble ai-bubble">' + assistantHtml(msg) + "</div>";
   } else if (msg.role === "bashExecution") {
     var head = "💻 " + esc(msg.command || "");
     var out = (msg.output || "") + (msg.cancelled ? "\n[已取消]" : "") + (msg.exitCode !== undefined && msg.exitCode !== null && msg.exitCode !== 0 ? "\n[退出码 " + msg.exitCode + "]" : "");
@@ -6967,55 +8632,66 @@ function cloneBlock(b) {
   if (b.type === "toolCall") return { type: "toolCall", name: b.name || "", args: b.arguments || {}, raw: "" };
   return b;
 }
-function beginLive(msg) {
+function beginLiveRow(msg, extraClass, badgeHtml) {
   hideEmpty();
-  if (live) { live.row.remove(); live = null; }
-  var row = el("div", "msg assistant");
+  var row = el("div", "msg assistant" + (extraClass ? " " + extraClass : ""));
+  if (badgeHtml) {
+    var badge = el("div", "msg-agent");
+    badge.innerHTML = badgeHtml;
+    row.appendChild(badge);
+  }
   var bubble = el("div", "bubble ai-bubble");
   row.appendChild(bubble);
   messagesEl.appendChild(row);
-  live = { row: row, bubble: bubble, blocks: new Map() };
-  if (Array.isArray(msg.content)) {
-    msg.content.forEach(function (b, i) { live.blocks.set(i, cloneBlock(b)); });
+  var obj = { row: row, bubble: bubble, blocks: new Map(), paintPending: false };
+  if (msg && Array.isArray(msg.content)) {
+    msg.content.forEach(function (b, i) { obj.blocks.set(i, cloneBlock(b)); });
   }
-  paintLive();
+  return obj;
+}
+function beginLive(msg) {
+  if (live) { live.row.remove(); live = null; }
+  live = beginLiveRow(msg, null, null);
+  paintLiveFor(live);
   scrollDown();
 }
-var livePaintPending = false;
-function schedulePaintLive() {
-  if (livePaintPending) return;
-  livePaintPending = true;
+function schedulePaintLiveFor(l) {
+  if (!l || l.paintPending) return;
+  l.paintPending = true;
   var raf = window.requestAnimationFrame || function (fn) { return setTimeout(fn, 40); };
   raf(function () {
-    livePaintPending = false;
-    paintLive();
+    l.paintPending = false;
+    paintLiveFor(l);
     scrollDown();
   });
 }
-function updateLive(e) {
-  if (!live) beginLive({ role: "assistant", content: [] });
+function schedulePaintLive() {
+  schedulePaintLiveFor(live);
+}
+function updateLiveFor(l, e) {
+  if (!l) return;
   var ci = typeof e.contentIndex === "number" ? e.contentIndex : 0;
-  var b = live.blocks.get(ci);
+  var b = l.blocks.get(ci);
   switch (e.type) {
-    case "text_start": live.blocks.set(ci, { type: "text", text: "" }); break;
+    case "text_start": l.blocks.set(ci, { type: "text", text: "" }); break;
     case "text_delta":
-      if (!b || b.type !== "text") { b = { type: "text", text: "" }; live.blocks.set(ci, b); }
+      if (!b || b.type !== "text") { b = { type: "text", text: "" }; l.blocks.set(ci, b); }
       b.text += e.delta || "";
       break;
-    case "text_end": live.blocks.set(ci, { type: "text", text: e.content || (b && b.text) || "" }); break;
-    case "thinking_start": live.blocks.set(ci, { type: "thinking", thinking: "" }); break;
+    case "text_end": l.blocks.set(ci, { type: "text", text: e.content || (b && b.text) || "" }); break;
+    case "thinking_start": l.blocks.set(ci, { type: "thinking", thinking: "" }); break;
     case "thinking_delta":
-      if (!b || b.type !== "thinking") { b = { type: "thinking", thinking: "" }; live.blocks.set(ci, b); }
+      if (!b || b.type !== "thinking") { b = { type: "thinking", thinking: "" }; l.blocks.set(ci, b); }
       b.thinking += e.delta || "";
       break;
-    case "thinking_end": live.blocks.set(ci, { type: "thinking", thinking: e.content || (b && b.thinking) || "" }); break;
-    case "toolcall_start": live.blocks.set(ci, { type: "toolCall", name: e.toolName || "", args: {}, raw: "" }); break;
+    case "thinking_end": l.blocks.set(ci, { type: "thinking", thinking: e.content || (b && b.thinking) || "" }); break;
+    case "toolcall_start": l.blocks.set(ci, { type: "toolCall", name: e.toolName || "", args: {}, raw: "" }); break;
     case "toolcall_delta":
-      if (!b || b.type !== "toolCall") { b = { type: "toolCall", name: e.toolName || "", args: {}, raw: "" }; live.blocks.set(ci, b); }
+      if (!b || b.type !== "toolCall") { b = { type: "toolCall", name: e.toolName || "", args: {}, raw: "" }; l.blocks.set(ci, b); }
       b.raw = (b.raw || "") + (e.delta || "");
       break;
     case "toolcall_end":
-      live.blocks.set(ci, {
+      l.blocks.set(ci, {
         type: "toolCall",
         name: (e.toolCall && e.toolCall.name) || (b && b.name) || "",
         args: (e.toolCall && e.toolCall.arguments) || {},
@@ -7024,13 +8700,17 @@ function updateLive(e) {
       break;
     default: break;
   }
-  schedulePaintLive();
+  schedulePaintLiveFor(l);
 }
-function paintLive() {
-  if (!live) return;
+function updateLive(e) {
+  if (!live) beginLive({ role: "assistant", content: [] });
+  updateLiveFor(live, e);
+}
+function paintLiveFor(l) {
+  if (!l) return;
   // 复用已有的 audio/video 节点，避免逐字刷新时反复重建播放器导致重新加载或播放中断。
   var oldMedia = {};
-  var oldNodes = live.bubble.querySelectorAll("audio,video");
+  var oldNodes = l.bubble.querySelectorAll("audio,video");
   for (var mi = 0; mi < oldNodes.length; mi++) {
     var om = oldNodes[mi];
     var okey = om.tagName.toLowerCase() + "|" + (om.getAttribute("src") || "");
@@ -7038,9 +8718,9 @@ function paintLive() {
     oldMedia[okey].push(om);
   }
   var out = "";
-  var keys = Array.from(live.blocks.keys()).sort(function (a, b) { return a - b; });
+  var keys = Array.from(l.blocks.keys()).sort(function (a, b) { return a - b; });
   for (var i = 0; i < keys.length; i++) {
-    var b = live.blocks.get(keys[i]);
+    var b = l.blocks.get(keys[i]);
     if (!b) continue;
     if (b.type === "text") out += '<div class="text">' + (b.text ? md(b.text) : '<span class="muted">…</span>') + "</div>";
     else if (b.type === "thinking") out += '<details class="think" open><summary>思考中…</summary><div class="think-body">' + esc(b.thinking) + "</div></details>";
@@ -7064,8 +8744,11 @@ function paintLive() {
       if (nm.parentNode) nm.parentNode.replaceChild(reused, nm);
     }
   }
-  while (live.bubble.firstChild) live.bubble.removeChild(live.bubble.firstChild);
-  while (temp.firstChild) live.bubble.appendChild(temp.firstChild);
+  while (l.bubble.firstChild) l.bubble.removeChild(l.bubble.firstChild);
+  while (temp.firstChild) l.bubble.appendChild(temp.firstChild);
+}
+function paintLive() {
+  paintLiveFor(live);
 }
 
 document.addEventListener("click", function (e) {
@@ -7122,6 +8805,7 @@ function toast(text, kind) {
 var histSeq = 0;
 var histActiveKey = "";
 function histAgentName(id) {
+  if (id === "group") return "群聊";
   if (id === "pi") return "Pi";
   if (id === "opencode") return "OpenCode";
   if (id === "codex") return "Codex";
@@ -7144,7 +8828,9 @@ function histMessageHtml(m) {
     return '<div class="msg user hist-msg"><div class="bubble user-bubble">' + contentBlocks(m.content) + "</div></div>";
   }
   if (m.role === "assistant") {
-    return '<div class="msg assistant hist-msg"><div class="bubble ai-bubble">' + assistantHtml(m) + "</div></div>";
+    var isGroupMsg = !!(m.agentId || m.agentName);
+    var badge = isGroupMsg ? '<div class="msg-agent">' + agentBadgeHtml(m.agentId || "", m.agentName || histAgentName(m.agentId || "")) + "</div>" : "";
+    return '<div class="msg assistant hist-msg' + (isGroupMsg ? " group-msg" : "") + '">' + badge + '<div class="bubble ai-bubble">' + assistantHtml(m) + "</div></div>";
   }
   if (m.role === "toolResult") {
     return '<details class="toolcard hist-msg"><summary><span class="tname">🔧 ' + esc(m.toolName || "tool") +
@@ -7179,10 +8865,12 @@ function histRenderList(data) {
   for (var i = 0; i < sessions.length; i++) {
     var s = sessions[i];
     var key = s.agent + "|" + s.id;
+    var badgeText = histAgentName(s.agent);
+    if (s.type === "group" && s.memberNames && s.memberNames.length) badgeText += " · " + s.memberNames.join(" / ");
     html += '<button type="button" class="hist-row' + (key === histActiveKey ? " active" : "") +
       '" data-agent="' + esc(s.agent) + '" data-id="' + esc(s.id) + '" data-key="' + esc(key) + '">' +
       '<div class="hist-title" title="点击切换到该会话">' + esc(s.title || "未命名会话") + "</div>" +
-      '<div class="hist-meta"><span class="hist-badge">' + esc(histAgentName(s.agent)) + "</span>" +
+      '<div class="hist-meta"><span class="hist-badge">' + esc(badgeText) + "</span>" +
       (s.updatedAt ? "<span>" + esc(histDateText(s.updatedAt)) + "</span>" : "") +
       (s.messageCount ? "<span>" + esc(s.messageCount) + " 条</span>" : "") +
       (s.current ? '<span class="hist-current">当前</span>' : "") + "</div>" +
@@ -7206,7 +8894,9 @@ async function histLoad(agent, id) {
     var s = (data && data.session) || {};
     var msgs = s.messages || [];
     detail.innerHTML = '<div class="hist-detail-head"><div class="hist-detail-title">' + esc(s.title || "未命名会话") +
-      '</div><div class="hist-detail-meta">' + esc(histAgentName(s.agent)) + " · " + esc(histDateText(s.updatedAt)) +
+      '</div><div class="hist-detail-meta">' + esc(histAgentName(s.agent)) +
+      (s.type === "group" && s.members && s.members.length ? "（" + esc(s.members.map(function (x) { return x.name || histAgentName(x.agentId); }).join("、")) + "）" : "") +
+      " · " + esc(histDateText(s.updatedAt)) +
       " · " + msgs.length + " 条消息" + (s.current ? " · 当前会话" : "") + "</div></div>" + histMessagesHtml(msgs);
     detail.scrollTop = 0;
   } catch (e) {
@@ -7230,7 +8920,18 @@ async function histSwitch(agent, id) {
     return;
   }
   try {
-    await resync();
+    if (agent === "group") {
+      CHAT_MODE = "group";
+      try { localStorage.setItem("agent_web_mode", "group"); } catch (e2) {}
+      applyModeUi();
+      await refreshGroups();
+      await loadGroupView();
+    } else {
+      CHAT_MODE = "single";
+      try { localStorage.setItem("agent_web_mode", "single"); } catch (e2) {}
+      applyModeUi();
+      await resync();
+    }
     toast("已切换到该会话", "ok");
   } catch (e) {
     toast("已切换，但刷新显示失败：" + String(e.message || e), "error");
@@ -7274,6 +8975,7 @@ $("#histList").addEventListener("click", function (ev) {
 
 function handleEvent(rec) {
   if (!rec || !rec.type) return;
+  if (CHAT_MODE === "group") return;
   switch (rec.type) {
     case "agent_start": setRunning(true); break;
     case "agent_settled": setRunning(false); refreshState(); fpOnAgentWork(); break;
@@ -7385,6 +9087,18 @@ function showNextUi() {
 var agentList = [];
 var currentAgent = "pi";
 var currentAgentModel = null;
+/* ---------- 群聊前端状态 ---------- */
+var CHAT_MODE = "single";
+try { if (localStorage.getItem("agent_web_mode") === "group") CHAT_MODE = "group"; } catch (e) {}
+var GROUP_MEMBERS = [];
+var GROUP_SHARE = true;
+var GROUP_MODE = "sequential";
+var GROUP_SESSION = "";
+var GROUP_RUNNING = false;
+var GROUP_LIVE = {};
+var GROUP_LIVE_PENDING = {};
+var GROUP_EDIT = [];
+var GROUP_CURRENT_AGENT = "";
 function findAgent(id) {
   for (var i = 0; i < agentList.length; i++) if (agentList[i].id === id) return agentList[i];
   return null;
@@ -7397,6 +9111,7 @@ function selectionValue(agentId, model) {
   return JSON.stringify({ agent: agentId, provider: (model && model.provider) || "", id: (model && model.id) || "" });
 }
 function updateAgentUi() {
+  if (CHAT_MODE === "group") { updateGroupBar(); return; }
   var name = currentAgentName();
   var input = $("#input");
   if (input) {
@@ -7439,6 +9154,7 @@ async function refreshAgents(force) {
     if (a.source) meta.push(a.source);
     if (a.version) meta.push(a.version);
     if (a.description) meta.push(a.description);
+    if (a.probeError) meta.push("探测失败：" + a.probeError);
     ao.title = meta.length ? (a.name || a.id) + " · " + meta.join(" · ") : (a.name || a.id);
     agentSel.appendChild(ao);
   }
@@ -7504,6 +9220,8 @@ function handleAgentsEvent(msg) {
         await refreshState();
         await loadHistory();
       }
+      await refreshGroups();
+      applyModeUi();
     } catch (e) {
       /* 定时轮询会兜底刷新 */
     } finally {
@@ -7571,8 +9289,14 @@ async function resync() {
   if (live) { live.row.remove(); live = null; }
   try {
     await refreshAgents(false);
-    await refreshState();
-    await loadHistory();
+    await refreshGroups();
+    applyModeUi();
+    if (CHAT_MODE === "group") {
+      await loadGroupView();
+    } else {
+      await refreshState();
+      await loadHistory();
+    }
     fpLoadDir(FP.dir, true);
     if (FP.openPath) fpReloadOpen(true);
   } catch (e) {
@@ -7585,6 +9309,7 @@ async function sendPrompt() {
   var input = $("#input");
   var text = input.value.trim();
   if (!text) return;
+  if (CHAT_MODE === "group") { await sendGroupPrompt(text); return; }
   if (isRunning && currentAgent !== "pi") {
     toast(currentAgentName() + " 正在运行：可点击「新建会话」开启并行会话，或先停止当前回合", "info");
     return;
@@ -7616,20 +9341,75 @@ function autoSize() {
   inputEl.style.height = "auto";
   inputEl.style.height = Math.min(inputEl.scrollHeight, 160) + "px";
 }
-inputEl.addEventListener("input", autoSize);
+inputEl.addEventListener("input", function () {
+  autoSize();
+  updateMentionPopup();
+});
 inputEl.addEventListener("keydown", function (e) {
+  if (MENTION.open && !e.isComposing) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (MENTION.items.length) {
+        MENTION.active = (MENTION.active + 1) % MENTION.items.length;
+        renderMentionPopup();
+      }
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (MENTION.items.length) {
+        MENTION.active = (MENTION.active - 1 + MENTION.items.length) % MENTION.items.length;
+        renderMentionPopup();
+      }
+      return;
+    }
+    if (e.key === "Enter" || e.key === "Tab") {
+      if (MENTION.items.length) {
+        e.preventDefault();
+        applyMention(MENTION.items[MENTION.active].id);
+        return;
+      }
+      if (e.key === "Tab") {
+        closeMentionPopup();
+        return;
+      }
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeMentionPopup();
+      return;
+    }
+  }
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     sendPrompt();
   }
 });
+inputEl.addEventListener("click", updateMentionPopup);
+inputEl.addEventListener("keyup", function (e) {
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") updateMentionPopup();
+});
+var mentionPopupEl = $("#mentionPopup");
+if (mentionPopupEl) {
+  mentionPopupEl.addEventListener("mousedown", function (ev) { ev.preventDefault(); });
+  mentionPopupEl.addEventListener("click", function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest("[data-mention-id]") : null;
+    if (!btn) return;
+    applyMention(btn.getAttribute("data-mention-id"));
+  });
+}
 $("#send").addEventListener("click", sendPrompt);
 $("#stop").addEventListener("click", async function () {
   var btn = this;
   btn.disabled = true;
   try {
-    var res = await rpc({ type: "abort" });
-    if (res && !res.success) toast("停止失败：" + (res.error || ""), "error");
+    if (CHAT_MODE === "group") {
+      await groupRpc({ type: "abort" });
+      setGroupRunning(false, "");
+    } else {
+      var res = await rpc({ type: "abort" });
+      if (res && !res.success) toast("停止失败：" + (res.error || ""), "error");
+    }
   } catch (e) {
     toast(String(e.message || e), "error");
   }
@@ -7717,6 +9497,20 @@ $("#detectBtn").addEventListener("click", async function () {
   }
 });
 $("#newBtn").addEventListener("click", async function () {
+  if (CHAT_MODE === "group") {
+    try {
+      await groupRpc({ type: "new_session" });
+      GROUP_LIVE = {};
+      GROUP_LIVE_PENDING = {};
+      GROUP_SESSION = "";
+      setGroupRunning(false, "");
+      await loadGroupView();
+      toast("已新建群聊会话", "ok");
+    } catch (e) {
+      toast("新建失败：" + String(e.message || e), "error");
+    }
+    return;
+  }
   var res = await rpc({ type: "new_session" });
   if (res && res.success && !(res.data && res.data.cancelled)) {
     messagesEl.innerHTML = "";
@@ -7802,6 +9596,10 @@ async function fpApi(path, opts) {
   }
   var data = null;
   try { data = await res.json(); } catch (e) { /* ignore */ }
+  if (res.status === 401) {
+    showLogin("需要访问令牌");
+    throw new Error("需要访问令牌");
+  }
   if (!res.ok) throw new Error((data && data.error) || ("HTTP " + res.status));
   return data || {};
 }
@@ -8417,6 +10215,7 @@ function sseClose() {
   }
 }
 function sseSchedule(delay) {
+  if (LOGIN_SHOWN) return;
   if (sseRetryTimer) clearTimeout(sseRetryTimer);
   sseRetryTimer = setTimeout(function () {
     sseRetryTimer = null;
@@ -8424,6 +10223,7 @@ function sseSchedule(delay) {
   }, Math.max(300, delay || 1500));
 }
 function connectSSE() {
+  if (LOGIN_SHOWN) return;
   sseClose();
   sseOpen = false;
   var es;
@@ -8457,8 +10257,14 @@ function connectSSE() {
       connectedOnce = true;
       try {
         await refreshAgents(false);
-        await refreshState();
-        await loadHistory();
+        await refreshGroups();
+        applyModeUi();
+        if (CHAT_MODE === "group") {
+          await loadGroupView();
+        } else {
+          await refreshState();
+          await loadHistory();
+        }
       } catch (e) {
         toast(String(e.message || e), "error");
       }
@@ -8481,9 +10287,10 @@ function connectSSE() {
     try { m = JSON.parse(ev.data); } catch (e) { return; }
     if (m.kind === "ping") return;
     if (m.kind === "pi") handleEvent(m.record);
+    else if (m.kind === "group") handleGroupEvent(m.record);
     else if (m.kind === "agents") handleAgentsEvent(m);
     else if (m.kind === "status") {
-      if (currentAgent === "pi" && !m.alive) setRunning(false);
+      if (CHAT_MODE === "single" && currentAgent === "pi" && !m.alive) setRunning(false);
     }
   };
 }
@@ -8511,7 +10318,817 @@ document.addEventListener("visibilitychange", function () {
     sseSchedule(300);
   }
 });
-connectSSE();
+/* ---------- 群聊前端逻辑 ---------- */
+function agentColor(id) {
+  var palette = ["#6366f1", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899", "#14b8a6", "#f97316", "#3b82f6"];
+  var s = String(id || "");
+  var h = 0;
+  for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 1000003;
+  return palette[h % palette.length];
+}
+function agentBadgeHtml(agentId, name) {
+  var label = name || histAgentName(agentId);
+  var initial = String(label || "A").trim().charAt(0).toUpperCase() || "A";
+  return '<span class="agent-avatar" style="background:' + agentColor(agentId) + '">' + esc(initial) + '</span><span>' + esc(label) + "</span>";
+}
+async function groupRpc(cmd) {
+  var res;
+  try {
+    res = await fetch(apiUrl("/api/group/command"), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cmd)
+    });
+  } catch (e) {
+    throw new Error("无法连接服务：" + (e.message || e));
+  }
+  if (res.status === 401) { showLogin("请先输入访问令牌"); throw new Error("需要访问令牌"); }
+  var data = null;
+  try { data = await res.json(); } catch (e) { data = null; }
+  if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || ("HTTP " + res.status));
+  return data;
+}
+/* ---------- 工具栏群聊成员图标（点击选中/取消） ---------- */
+async function toggleGroupMember(agentId) {
+  if (!agentId) return;
+  var list = GROUP_MEMBERS.map(function (m) {
+    return { agentId: m.agentId, model: m.model ? { provider: m.model.provider || "", id: m.model.id } : null };
+  });
+  var idx = -1;
+  for (var i = 0; i < list.length; i++) if (list[i].agentId === agentId) { idx = i; break; }
+  var adding = idx < 0;
+  if (adding) list.push({ agentId: agentId, model: null });
+  else list.splice(idx, 1);
+  try {
+    var r = await fpApi("/api/groups/members", {
+      method: "POST",
+      timeoutMs: 15000,
+      body: JSON.stringify({ members: list })
+    });
+    GROUP_MEMBERS = (r && r.members) || list;
+    GROUP_SHARE = !r || r.shareContext !== false;
+    if (r && r.mode) GROUP_MODE = r.mode;
+    updateGroupBar();
+    if (MENTION.open) updateMentionPopup();
+    var st = $("#sub");
+    if (st && CHAT_MODE === "group") st.textContent = GROUP_MEMBERS.length ? ("群聊 · " + GROUP_MEMBERS.map(function (m2) { return histAgentName(m2.agentId); }).join(" / ")) : "群聊 · 未选择成员";
+    toast((adding ? "已选中智能体：" : "已取消智能体：") + histAgentName(agentId) + (adding && GROUP_MEMBERS.length === 1 ? "，可以直接开始对话了" : ""), "ok");
+  } catch (e) {
+    toast("更新群聊成员失败：" + String((e && e.message) || e), "error");
+  }
+}
+function groupChipHtml(a, order, on) {
+  var nm = a.name || a.id;
+  var initial = String(nm || "A").trim().charAt(0).toUpperCase() || "A";
+  return '<button type="button" class="group-chip' + (on ? " on" : "") + '" data-gtoggle="' + esc(a.id) + '" title="' +
+    (on ? "已选中（第 " + order + " 位发言），点击取消" : "点击选中加入群聊") + '">' +
+    '<span class="agent-avatar" style="background:' + agentColor(a.id) + '">' + esc(initial) + "</span>" +
+    '<span class="gname-txt">' + esc(nm) + "</span>" +
+    (on ? '<span class="gorder-num">#' + order + "</span>" : "") +
+    "</button>";
+}
+/* ---------- @提及智能体选择（群聊模式） ---------- */
+var MENTION = { open: false, start: 0, end: 0, query: "", items: [], active: 0 };
+function mentionCandidates(query) {
+  var q = String(query || "").toLowerCase();
+  var list = [];
+  var used = {};
+  // 先按已选顺序列出群聊成员（带顺序号），再列出其余全部可用智能体（@ 后本轮临时加入）
+  for (var i = 0; i < GROUP_MEMBERS.length; i++) {
+    var id = GROUP_MEMBERS[i].agentId;
+    var a = findAgent(id);
+    if (!a || !a.available) continue;
+    var nm = a.name || histAgentName(id) || id;
+    if (q && String(nm).toLowerCase().indexOf(q) < 0 && String(id).toLowerCase().indexOf(q) < 0) continue;
+    used[id] = true;
+    list.push({ id: id, name: nm, selected: true, order: i + 1 });
+  }
+  var all = (agentList || []).filter(function (x) { return x && x.available; });
+  for (var j = 0; j < all.length; j++) {
+    var ag = all[j];
+    if (used[ag.id]) continue;
+    var name2 = ag.name || ag.id;
+    if (q && String(name2).toLowerCase().indexOf(q) < 0 && String(ag.id).toLowerCase().indexOf(q) < 0) continue;
+    list.push({ id: ag.id, name: name2, selected: false, order: 0 });
+  }
+  return list;
+}
+function closeMentionPopup() {
+  MENTION.open = false;
+  MENTION.items = [];
+  MENTION.query = "";
+  var mp = $("#mentionPopup");
+  if (mp) {
+    mp.hidden = true;
+    mp.innerHTML = "";
+  }
+}
+function renderMentionPopup() {
+  var mp = $("#mentionPopup");
+  if (!mp) return;
+  if (!MENTION.open) {
+    mp.hidden = true;
+    return;
+  }
+  var html = "";
+  if (!MENTION.items.length) {
+    var hasAvail = (agentList || []).some(function (a) { return a && a.available; });
+    html = '<div class="mention-empty">' + (hasAvail ? "没有匹配的智能体" : "未检测到可用智能体") + "</div>";
+  } else {
+    html = '<div class="mention-title">选择要 @ 的智能体（↑↓ 选择，Enter / Tab 确认，Esc 取消）</div>';
+    for (var i = 0; i < MENTION.items.length; i++) {
+      var it = MENTION.items[i];
+      var nm = it.name || it.id;
+      var initial = String(nm).trim().charAt(0).toUpperCase() || "A";
+      html += '<button type="button" class="mention-item' + (i === MENTION.active ? " active" : "") + (it.selected ? " on" : "") + '" data-mention-id="' + esc(it.id) + '">' +
+        '<span class="agent-avatar" style="background:' + agentColor(it.id) + '">' + esc(initial) + "</span>" +
+        '<span class="mention-name">' + esc(nm) + '</span><span class="mention-id">' +
+        (it.selected ? "群成员 #" + it.order : "未选中·@后加入") + " · @" + esc(it.id) + "</span></button>";
+    }
+  }
+  mp.innerHTML = html;
+  mp.hidden = false;
+}
+function updateMentionPopup() {
+  if (CHAT_MODE !== "group") {
+    closeMentionPopup();
+    return;
+  }
+  var input = $("#input");
+  if (!input) return;
+  var pos = typeof input.selectionStart === "number" ? input.selectionStart : input.value.length;
+  var before = input.value.slice(0, pos);
+  var m = /(^|[\s,，。.!！?？:：;；、])@([^\s@]*)$/.exec(before);
+  if (!m) {
+    closeMentionPopup();
+    return;
+  }
+  var query = m[2] || "";
+  if (!MENTION.open || query !== MENTION.query) MENTION.active = 0;
+  MENTION.open = true;
+  MENTION.start = pos - query.length - 1;
+  MENTION.end = pos;
+  MENTION.query = query;
+  MENTION.items = mentionCandidates(query);
+  if (!MENTION.items.length) {
+    var mp = $("#mentionPopup");
+    if (!mp) return;
+  }
+  renderMentionPopup();
+}
+function applyMention(id) {
+  var input = $("#input");
+  if (!input || !id) return;
+  var a = findAgent(id);
+  var nm = (a && a.name) || histAgentName(id) || id;
+  var val = input.value;
+  var insert = "@" + nm + " ";
+  input.value = val.slice(0, MENTION.start) + insert + val.slice(MENTION.end);
+  var caret = MENTION.start + insert.length;
+  try { input.setSelectionRange(caret, caret); } catch (e) {}
+  closeMentionPopup();
+  autoSize();
+  try { input.focus(); } catch (e) {}
+}
+function updateGroupBar() {
+  var bar = $("#groupBar");
+  if (!bar) return;
+  var chips = $("#groupChips");
+  if (chips) {
+    var avail = (agentList || []).filter(function (a) { return a.available; });
+    var html = "";
+    var used = {};
+    for (var s = 0; s < GROUP_MEMBERS.length; s++) {
+      var m = GROUP_MEMBERS[s];
+      var a = findAgent(m.agentId);
+      if (a && a.available) {
+        used[a.id] = true;
+        html += groupChipHtml(a, s + 1, true);
+      }
+    }
+    for (var ci = 0; ci < avail.length; ci++) {
+      var ag = avail[ci];
+      if (used[ag.id]) continue;
+      html += groupChipHtml(ag, 0, false);
+    }
+    if (!html) html = '<span class="muted" style="font-size:.76rem">暂无可用智能体</span>';
+    chips.innerHTML = html;
+  }
+  var input = $("#input");
+  if (input && CHAT_MODE === "group") {
+    input.placeholder = "给群聊成员发消息…（Enter 发送，@成员 定向提问）";
+  }
+  var titleEl = $("#emptyTitle");
+  var descEl = $("#emptyDesc");
+  if (CHAT_MODE === "group" && titleEl && descEl && !messagesEl.children.length) {
+    if (GROUP_MEMBERS.length) {
+      titleEl.textContent = "群聊已就绪";
+      descEl.innerHTML = "成员：" + esc(GROUP_MEMBERS.map(function (m) { return histAgentName(m.agentId); }).join("、")) +
+        "<br>直接输入消息，成员会按顺序依次回复" + (GROUP_SHARE ? "并共享上下文" : "") + "；可用 @成员名 定向提问";
+    } else {
+      titleEl.textContent = "请选择群聊成员";
+      descEl.innerHTML = "点击顶部智能体图标选中要对话的成员（可多选，选中后高亮），再输入消息即可开始群聊";
+    }
+  }
+}
+function applyModeUi() {
+  var single = CHAT_MODE !== "group";
+  var modeSingle = $("#modeSingle"), modeGroup = $("#modeGroup");
+  if (modeSingle) modeSingle.classList.toggle("active", single);
+  if (modeGroup) modeGroup.classList.toggle("active", !single);
+  var ag = $("#agent"), md = $("#model"), gb = $("#groupBar");
+  if (ag) ag.hidden = !single;
+  if (md) md.hidden = !single;
+  if (gb) gb.hidden = single;
+  if (single) closeMentionPopup();
+  if (!single) updateGroupBar();
+  else updateAgentUi();
+}
+function setGroupRunning(running, currentAgent) {
+  GROUP_RUNNING = !!running;
+  GROUP_CURRENT_AGENT = currentAgent || "";
+  var stopBtn = $("#stop");
+  if (stopBtn) stopBtn.hidden = CHAT_MODE === "group" ? !GROUP_RUNNING : !isRunning;
+  var st = $("#groupStatus");
+  if (st) {
+    if (GROUP_RUNNING) {
+      st.textContent = GROUP_MODE === "parallel" ? "群聊成员正在并行回复…" : (GROUP_CURRENT_AGENT ? (histAgentName(GROUP_CURRENT_AGENT) + " 正在回复…") : "群聊成员正在回复…");
+      st.hidden = false;
+    } else {
+      st.hidden = true;
+      st.textContent = "";
+    }
+  }
+  updateDot();
+}
+function groupLiveKey(agentId) {
+  return agentId + "|" + (GROUP_SESSION || "");
+}
+function groupPendingRow(agentId, agentName) {
+  var key = groupLiveKey(agentId);
+  if (GROUP_LIVE_PENDING[key]) {
+    try { GROUP_LIVE_PENDING[key].row.remove(); } catch (e) {}
+  }
+  // 与单聊 live 气泡一致（同一套 beginLiveRow / paintLiveFor 渲染）
+  var l = beginLiveRow({ role: "assistant", content: [] }, "group-msg", agentBadgeHtml(agentId, agentName || histAgentName(agentId)));
+  GROUP_LIVE_PENDING[key] = l;
+  paintLiveFor(l);
+  scrollDown();
+  return l;
+}
+function groupClearPending() {
+  for (var k in GROUP_LIVE_PENDING) {
+    if (Object.prototype.hasOwnProperty.call(GROUP_LIVE_PENDING, k)) {
+      try { GROUP_LIVE_PENDING[k].row.remove(); } catch (e) {}
+    }
+  }
+  GROUP_LIVE_PENDING = {};
+}
+function groupBeginLive(agentId, agentName, msg) {
+  var key = groupLiveKey(agentId);
+  if (GROUP_LIVE[key]) {
+    try { GROUP_LIVE[key].row.remove(); } catch (e) {}
+    delete GROUP_LIVE[key];
+  }
+  if (GROUP_LIVE_PENDING[key]) {
+    try { GROUP_LIVE_PENDING[key].row.remove(); } catch (e) {}
+    delete GROUP_LIVE_PENDING[key];
+  }
+  var l = beginLiveRow(msg || { role: "assistant", content: [] }, "group-msg", agentBadgeHtml(agentId, agentName || histAgentName(agentId)));
+  GROUP_LIVE[key] = l;
+  paintLiveFor(l);
+  scrollDown();
+  return l;
+}
+function groupUpdateLive(agentId, agentName, ev) {
+  var key = groupLiveKey(agentId);
+  var l = GROUP_LIVE[key];
+  if (!l) l = groupBeginLive(agentId, agentName, { role: "assistant", content: [] });
+  updateLiveFor(l, ev);
+}
+function groupLiveEnd(agentId) {
+  var key = groupLiveKey(agentId);
+  var l = GROUP_LIVE[key];
+  if (l) {
+    try { l.row.remove(); } catch (e) {}
+    delete GROUP_LIVE[key];
+  }
+  if (GROUP_LIVE_PENDING[key]) {
+    try { GROUP_LIVE_PENDING[key].row.remove(); } catch (e) {}
+    delete GROUP_LIVE_PENDING[key];
+  }
+}
+function handleGroupEvent(rec) {
+  if (!rec || typeof rec !== "object") return;
+  var agentId = rec.groupAgent || "";
+  var agentName = rec.groupAgentName || histAgentName(agentId);
+  if (rec.groupSessionId && GROUP_SESSION && rec.groupSessionId !== GROUP_SESSION) return;
+  switch (rec.type) {
+    case "agent_start":
+      setGroupRunning(true, agentId);
+      break;
+    case "message_start":
+      if (rec.message && rec.message.role === "assistant") groupBeginLive(agentId, agentName, rec.message);
+      break;
+    case "message_update":
+      if (rec.assistantMessageEvent) groupUpdateLive(agentId, agentName, rec.assistantMessageEvent);
+      break;
+    case "message_end": {
+      var msg = rec.message;
+      if (!msg) break;
+      if (msg.role === "assistant") {
+        // 最终消息由 group_message 统一渲染（带成员徽标），这里先结束流式气泡。
+        groupLiveEnd(agentId);
+      } else if (msg.role === "toolResult") {
+        toolCard("g:" + agentId + ":" + (msg.toolCallId || ""), msg.toolName, null, resultText(msg.content), msg.isError ? "失败" : "完成", !!msg.isError);
+      }
+      break;
+    }
+    case "tool_execution_start":
+      toolCard("g:" + agentId + ":" + (rec.toolCallId || ""), rec.toolName, rec.args == null ? null : rec.args, null, "执行中…", false);
+      break;
+    case "tool_execution_update":
+      toolCard("g:" + agentId + ":" + (rec.toolCallId || ""), rec.toolName, rec.args == null ? null : rec.args, resultText(rec.partialResult), "执行中…", false);
+      break;
+    case "tool_execution_end":
+      toolCard("g:" + agentId + ":" + (rec.toolCallId || ""), rec.toolName, rec.args == null ? null : rec.args, resultText(rec.result), rec.isError ? "失败" : "完成", !!rec.isError, rec.durationMs);
+      fpScheduleRefresh();
+      break;
+    case "agent_settled":
+      break;
+    case "extension_ui_request":
+      onUiRequest(rec);
+      break;
+    case "queue_update":
+      updateQueue(rec);
+      break;
+    case "group_message":
+      groupLiveEnd(agentId);
+      if (rec.message) {
+        var m = Object.assign({}, rec.message);
+        m.agentId = m.agentId || rec.agent || agentId;
+        m.agentName = m.agentName || rec.agentName || agentName;
+        renderMessage(m);
+      }
+      break;
+    case "group_aborted":
+      groupLiveEnd(agentId);
+      break;
+    case "group_done":
+      groupClearPending();
+      setGroupRunning(false, "");
+      fpOnAgentWork();
+      break;
+    case "group_error":
+      toast("群聊错误：" + (rec.message || ""), "error");
+      break;
+    default:
+      break;
+  }
+}
+async function refreshGroups() {
+  try {
+    var data = await fpApi("/api/groups", { timeoutMs: 15000 });
+    GROUP_MEMBERS = (data && data.members) || [];
+    GROUP_SHARE = !data || data.shareContext !== false;
+    GROUP_MODE = data && data.mode === "parallel" ? "parallel" : "sequential";
+    GROUP_SESSION = (data && data.sessionId) || "";
+    if (data && data.running) setGroupRunning(true, data.runningAgent || "");
+    updateGroupBar();
+  } catch (e) { /* ignore */ }
+}
+async function loadGroupView() {
+  try {
+    try {
+      var sr = await fetch(apiUrl("/api/status"), { credentials: "same-origin" });
+      if (sr.ok) {
+        var stj = await sr.json();
+        if (stj && stj.runningAgents && stj.runningAgents.length) setGroupRunning(true, stj.runningAgents[0]);
+        else setGroupRunning(false, "");
+      }
+    } catch (e0) { /* ignore */ }
+    var res = await groupRpc({ type: "get_messages" });
+    var data = res.data || {};
+    var msgs = data.messages || [];
+    messagesEl.innerHTML = "";
+    toolCards.clear();
+    GROUP_LIVE = {};
+    GROUP_LIVE_PENDING = {};
+    if (!msgs.length) showEmpty();
+    else {
+      hideEmpty();
+      for (var i = 0; i < msgs.length; i++) renderMessage(msgs[i]);
+    }
+    if (data.live && data.live.agentId) groupPendingRow(data.live.agentId, data.live.agentName);
+    if (msgs.length) scrollDown(true);
+    var st = $("#sub");
+    if (st) st.textContent = "群聊 · " + GROUP_MEMBERS.length + " 个成员";
+  } catch (e) {
+    toast(String(e.message || e), "error");
+  }
+}
+async function sendGroupPrompt(text) {
+  if (!GROUP_MEMBERS.length && !/@/.test(text)) {
+    toast("请先点击顶部智能体图标选中要对话的成员，或输入 @智能体 直接对话", "info");
+    return;
+  }
+  if (GROUP_RUNNING) {
+    toast("群聊正在回复中，请等待完成或先停止", "info");
+    return;
+  }
+  var input = $("#input");
+  var sendBtn = $("#send");
+  sendBtn.disabled = true;
+  try {
+    var res = await groupRpc({ type: "prompt", message: text, members: GROUP_MEMBERS });
+    if (res.sessionId) GROUP_SESSION = res.sessionId;
+    input.value = "";
+    closeMentionPopup();
+    autoSize();
+    hideEmpty();
+    renderMessage({ role: "user", content: [{ type: "text", text: text }] });
+    setGroupRunning(true, (res.targets && res.targets[0]) || "");
+  } catch (e) {
+    toast("发送失败：" + String(e.message || e), "error");
+  }
+  sendBtn.disabled = false;
+}
+function openGroupModal() {
+  var modal = $("#groupModal");
+  if (!modal) return;
+  GROUP_EDIT = GROUP_MEMBERS.map(function (m) {
+    return { agentId: m.agentId, model: m.model ? { provider: m.model.provider || "", id: m.model.id } : null };
+  });
+  var nameEl = $("#groupName");
+  if (nameEl) nameEl.value = GROUP_SESSION ? "当前群聊" : "";
+  var shareEl = $("#groupShare");
+  if (shareEl) shareEl.checked = GROUP_SHARE;
+  var modeEl = $("#groupMode");
+  if (modeEl) modeEl.value = GROUP_MODE;
+  renderGroupModal();
+  modal.hidden = false;
+}
+function closeGroupModal() {
+  var modal = $("#groupModal");
+  if (modal) modal.hidden = true;
+}
+function renderGroupModal() {
+  var box = $("#groupMembers");
+  if (!box) return;
+  var info = $("#groupSelInfo");
+  if (info) info.textContent = "已选 " + GROUP_EDIT.length + " 个成员" + (GROUP_EDIT.length ? "（按顺序发言）" : "");
+  var available = agentList.filter(function (a) { return a.available; });
+  if (!available.length) {
+    box.innerHTML = '<div class="mgr-muted">未检测到可用智能体</div>';
+    return;
+  }
+  var html = "";
+  for (var i = 0; i < available.length; i++) {
+    var a = available[i];
+    var idx = -1;
+    for (var k = 0; k < GROUP_EDIT.length; k++) if (GROUP_EDIT[k].agentId === a.id) { idx = k; break; }
+    var on = idx >= 0;
+    var models = a.models || [];
+    var curModel = on && GROUP_EDIT[idx].model ? GROUP_EDIT[idx].model : null;
+    var opts = '<option value="">默认模型</option>';
+    for (var j = 0; j < models.length; j++) {
+      var m = models[j];
+      var val = (m.provider || "") + "|" + m.id;
+      var sel = curModel && curModel.id === m.id ? " selected" : "";
+      opts += '<option value="' + esc(val) + '"' + sel + ">" + esc(m.label || m.id) + "</option>";
+    }
+    html += '<div class="gmember-row' + (on ? " on" : "") + '" data-agent="' + esc(a.id) + '">' +
+      '<label class="gname"><input type="checkbox" data-gcheck="' + esc(a.id) + '"' + (on ? " checked" : "") + "> " + agentBadgeHtml(a.id, a.name || a.id) + "</label>" +
+      '<select data-gmodel="' + esc(a.id) + '"' + (on ? "" : " disabled") + ">" + opts + "</select>" +
+      (on ? '<span class="gorder"><button type="button" data-gup="' + esc(a.id) + '" title="上移">↑</button><button type="button" data-gdown="' + esc(a.id) + '" title="下移">↓</button></span>' : "") +
+      "</div>";
+  }
+  // 按发言顺序排列：已选成员在前，按 GROUP_EDIT 顺序；未选成员在后
+  var rows = {};
+  var tmp = document.createElement("div");
+  tmp.innerHTML = html;
+  var allRows = Array.prototype.slice.call(tmp.children);
+  for (var r = 0; r < allRows.length; r++) rows[allRows[r].getAttribute("data-agent")] = allRows[r];
+  var ordered = [];
+  for (var e = 0; e < GROUP_EDIT.length; e++) {
+    if (rows[GROUP_EDIT[e].agentId]) ordered.push(rows[GROUP_EDIT[e].agentId]);
+  }
+  for (var q = 0; q < allRows.length; q++) {
+    var id = allRows[q].getAttribute("data-agent");
+    if (ordered.indexOf(allRows[q]) < 0) ordered.push(allRows[q]);
+  }
+  box.innerHTML = "";
+  for (var x = 0; x < ordered.length; x++) box.appendChild(ordered[x]);
+}
+function bindGroupModal() {
+  var modal = $("#groupModal");
+  if (!modal) return;
+  modal.addEventListener("change", function (ev) {
+    var t = ev.target;
+    if (!t) return;
+    if (t.hasAttribute && t.hasAttribute("data-gcheck")) {
+      var id = t.getAttribute("data-gcheck");
+      if (t.checked) {
+        if (!GROUP_EDIT.some(function (m) { return m.agentId === id; })) GROUP_EDIT.push({ agentId: id, model: null });
+      } else {
+        GROUP_EDIT = GROUP_EDIT.filter(function (m) { return m.agentId !== id; });
+      }
+      renderGroupModal();
+    } else if (t.hasAttribute && t.hasAttribute("data-gmodel")) {
+      var aid = t.getAttribute("data-gmodel");
+      var v = t.value;
+      for (var i = 0; i < GROUP_EDIT.length; i++) {
+        if (GROUP_EDIT[i].agentId === aid) {
+          if (!v) GROUP_EDIT[i].model = null;
+          else {
+            var parts = v.split("|");
+            GROUP_EDIT[i].model = { provider: parts[0] || "", id: parts.slice(1).join("|") || "" };
+          }
+        }
+      }
+    }
+  });
+  modal.addEventListener("click", function (ev) {
+    var t = ev.target;
+    if (!t || !t.getAttribute) return;
+    var up = t.getAttribute("data-gup");
+    var down = t.getAttribute("data-gdown");
+    if (!up && !down) return;
+    var id = up || down;
+    var idx = -1;
+    for (var i = 0; i < GROUP_EDIT.length; i++) if (GROUP_EDIT[i].agentId === id) { idx = i; break; }
+    if (idx < 0) return;
+    var swap = up ? idx - 1 : idx + 1;
+    if (swap < 0 || swap >= GROUP_EDIT.length) return;
+    var tmp = GROUP_EDIT[idx];
+    GROUP_EDIT[idx] = GROUP_EDIT[swap];
+    GROUP_EDIT[swap] = tmp;
+    renderGroupModal();
+  });
+  $("#groupClose").addEventListener("click", closeGroupModal);
+  $("#groupDeleteMembers").addEventListener("click", function () { GROUP_EDIT = []; renderGroupModal(); });
+  $("#groupSave").addEventListener("click", async function () {
+    if (!GROUP_EDIT.length) { toast("请至少勾选一个智能体", "error"); return; }
+    var btn = this;
+    btn.disabled = true;
+    try {
+      var shareEl = $("#groupShare");
+      var modeEl = $("#groupMode");
+      var r = await fpApi("/api/groups/members", {
+        method: "POST",
+        timeoutMs: 20000,
+        body: JSON.stringify({ members: GROUP_EDIT, shareContext: !!(shareEl && shareEl.checked), mode: modeEl ? modeEl.value : GROUP_MODE })
+      });
+      GROUP_MEMBERS = (r && r.members) || GROUP_EDIT;
+      GROUP_SHARE = !r || r.shareContext !== false;
+      GROUP_MODE = r && r.mode === "parallel" ? "parallel" : "sequential";
+      CHAT_MODE = "group";
+      try { localStorage.setItem("agent_web_mode", "group"); } catch (e) {}
+      applyModeUi();
+      updateGroupBar();
+      closeGroupModal();
+      await loadGroupView();
+      toast("已保存群聊成员：" + GROUP_MEMBERS.map(function (m) { return histAgentName(m.agentId); }).join("、"), "ok");
+    } catch (e) {
+      toast("保存失败：" + String(e.message || e), "error");
+    }
+    btn.disabled = false;
+  });
+  var gbtn = $("#groupBtn");
+  if (gbtn) gbtn.addEventListener("click", openGroupModal);
+  var gchips = $("#groupChips");
+  if (gchips) gchips.addEventListener("click", function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest("[data-gtoggle]") : null;
+    if (!btn) return;
+    toggleGroupMember(btn.getAttribute("data-gtoggle"));
+  });
+  modal.addEventListener("click", function (ev) { if (ev.target === modal) closeGroupModal(); });
+}
+bindGroupModal();
+$("#modeSingle").addEventListener("click", async function () {
+  if (CHAT_MODE === "single") return;
+  CHAT_MODE = "single";
+  try { localStorage.setItem("agent_web_mode", "single"); } catch (e) {}
+  applyModeUi();
+  await resync();
+});
+$("#modeGroup").addEventListener("click", async function () {
+  if (CHAT_MODE === "group") return;
+  CHAT_MODE = "group";
+  try { localStorage.setItem("agent_web_mode", "group"); } catch (e) {}
+  applyModeUi();
+  await refreshGroups();
+  await loadGroupView();
+});
+
+/* ---------- 登录 / 用户 / 智能体管理 ---------- */
+var MGR_AGENTS = [];
+function showLogin(msg) {
+  LOGIN_SHOWN = true;
+  var ov = $("#loginOverlay");
+  if (!ov) return;
+  ov.hidden = false;
+  var err = $("#loginError");
+  if (err) err.textContent = msg || "";
+  var inp = $("#loginToken");
+  if (inp) setTimeout(function () { try { inp.focus(); } catch (e) {} }, 50);
+}
+function hideLogin() {
+  LOGIN_SHOWN = false;
+  var ov = $("#loginOverlay");
+  if (ov) ov.hidden = true;
+}
+async function loadMe() {
+  try {
+    var res = await fetch(apiUrl("/api/me"), { credentials: "same-origin" });
+    if (res.status === 401) { showLogin("请输入访问令牌"); return false; }
+    var me = await res.json();
+    if (!me || !me.ok) { showLogin((me && me.error) || "登录状态无效"); return false; }
+    CURRENT_USER = me;
+    hideLogin();
+    var nameEl = $("#userName");
+    if (nameEl) nameEl.textContent = me.name || me.id || "用户";
+    var av = $("#userAvatar");
+    if (av) av.textContent = (String(me.name || me.id || "U").trim().charAt(0) || "U").toUpperCase();
+    var btn = $("#userBtn");
+    if (btn) btn.title = (me.name || me.id) + (me.multiUser ? " · 多用户" : " · 单用户");
+    return true;
+  } catch (e) {
+    return true;
+  }
+}
+async function doLogin() {
+  var input = $("#loginToken");
+  var token = input ? input.value.trim() : "";
+  if (!token) { showLogin("请输入访问令牌"); return; }
+  var btn = $("#loginBtn");
+  if (btn) btn.disabled = true;
+  try {
+    var res = await fetch("/api/login", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: token })
+    });
+    var data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "登录失败");
+    try { sessionStorage.removeItem("pi_token"); } catch (e) {}
+    location.reload();
+  } catch (e) {
+    showLogin(String((e && e.message) || e));
+  }
+  if (btn) btn.disabled = false;
+}
+async function doLogout() {
+  try { await fetch("/api/logout", { method: "POST", credentials: "same-origin" }); } catch (e) {}
+  try { sessionStorage.removeItem("pi_token"); } catch (e) {}
+  location.reload();
+}
+function openAgentManager() {
+  var modal = $("#agentMgrModal");
+  if (!modal) return;
+  modal.hidden = false;
+  refreshAgentManager();
+}
+function closeAgentManager() {
+  var modal = $("#agentMgrModal");
+  if (modal) modal.hidden = true;
+}
+async function refreshAgentManager() {
+  var listEl = $("#mgrList");
+  if (!listEl) return;
+  listEl.innerHTML = '<div class="mgr-muted">加载中…</div>';
+  try {
+    var data = await fpApi("/api/agents?refresh=1", { timeoutMs: 25000 });
+    MGR_AGENTS = (data && data.agents) || [];
+    renderAgentManager();
+  } catch (e) {
+    listEl.innerHTML = '<div class="mgr-err">加载失败：' + esc(String((e && e.message) || e)) + '</div>';
+  }
+}
+function renderAgentManager() {
+  var listEl = $("#mgrList");
+  if (!listEl) return;
+  var html = "";
+  for (var i = 0; i < MGR_AGENTS.length; i++) {
+    var a = MGR_AGENTS[i];
+    var isRemote = a.kind === "remote";
+    var badge = isRemote
+      ? '<span class="mgr-badge remote">远程</span>'
+      : '<span class="mgr-badge">' + esc(a.kind === "native" ? "原生" : "本机") + '</span>';
+    var models = (a.models || []).length;
+    var sub = (isRemote ? (a.source || "远程") : (a.bin || a.source || "")) + " · 模型 " + models;
+    if (a.description) sub += " · " + a.description;
+    var btns = '<button class="tiny" data-mgr-test="' + esc(a.id) + '" type="button">测试</button>';
+    if (isRemote) btns += '<button class="tiny danger-outline" data-mgr-del="' + esc(a.id) + '" type="button">删除</button>';
+    html += '<div class="mgr-agent"><div class="info"><b>' + esc(a.name || a.id) + ' ' + badge + '</b><small>' + esc(a.id + " · " + sub) + '</small></div>' + btns +
+      (a.probeError ? '<div class="mgr-err">探测：' + esc(a.probeError) + '</div>' : "") + '</div>';
+  }
+  if (!MGR_AGENTS.length) html = '<div class="mgr-muted">尚未发现任何智能体。确认 CLI 已安装并在 PATH 中，然后点击“重新探测”。</div>';
+  listEl.innerHTML = html;
+  var testBtns = listEl.querySelectorAll("[data-mgr-test]");
+  for (var t = 0; t < testBtns.length; t++) {
+    testBtns[t].addEventListener("click", function () { testAgent(this.getAttribute("data-mgr-test"), this); });
+  }
+  var delBtns = listEl.querySelectorAll("[data-mgr-del]");
+  for (var d = 0; d < delBtns.length; d++) {
+    delBtns[d].addEventListener("click", function () { deleteRemoteAgent(this.getAttribute("data-mgr-del")); });
+  }
+}
+async function testAgent(id, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = "测试中…"; }
+  try {
+    var r = await fpApi("/api/agents/test", { method: "POST", body: JSON.stringify({ agent: id }), timeoutMs: 15000 });
+    if (r && r.ok) {
+      toast("连接正常：" + id + (r.version ? " · " + r.version : "") + (r.ms != null ? " (" + r.ms + "ms)" : ""), "ok");
+    } else {
+      toast("测试失败：" + ((r && r.error) || "未知错误"), "error");
+    }
+  } catch (e) {
+    toast("测试失败：" + String((e && e.message) || e), "error");
+  }
+  if (btn) { btn.disabled = false; btn.textContent = "测试"; }
+}
+function resetMgrForm() {
+  var ids = ["mgrName", "mgrId", "mgrUrl", "mgrToken", "mgrRemoteAgent", "mgrModel", "mgrDesc"];
+  for (var i = 0; i < ids.length; i++) {
+    var el = $("#" + ids[i]);
+    if (el) el.value = "";
+  }
+  var t = $("#mgrTimeout");
+  if (t) t.value = "600";
+  var p = $("#mgrProtocol");
+  if (p) p.value = "agent-web";
+}
+async function saveRemoteAgent() {
+  var name = $("#mgrName").value.trim();
+  var id = $("#mgrId").value.trim();
+  var url = $("#mgrUrl").value.trim();
+  var protocol = $("#mgrProtocol").value;
+  if (!name && !id) { toast("请填写显示名称或 ID", "error"); return; }
+  if (!url) { toast("请填写远程地址 URL", "error"); return; }
+  var payload = {
+    id: id || name,
+    name: name || id,
+    kind: "remote",
+    protocol: protocol,
+    url: url,
+    token: $("#mgrToken").value.trim(),
+    remote_agent: $("#mgrRemoteAgent").value.trim(),
+    model: $("#mgrModel").value.trim(),
+    timeout_seconds: Number($("#mgrTimeout").value || 600),
+    description: $("#mgrDesc").value.trim()
+  };
+  var saveBtn = $("#mgrSave");
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    var r = await fpApi("/api/agents/remote", { method: "POST", body: JSON.stringify(payload), timeoutMs: 25000 });
+    if (!r || !r.ok) throw new Error((r && r.error) || "保存失败");
+    toast("远程智能体已保存：" + (payload.name || payload.id), "ok");
+    resetMgrForm();
+    await refreshAgents(true);
+    await refreshAgentManager();
+  } catch (e) {
+    toast("保存失败：" + String((e && e.message) || e), "error");
+  }
+  if (saveBtn) saveBtn.disabled = false;
+}
+async function deleteRemoteAgent(id) {
+  if (!confirm("删除远程智能体 " + id + " ？")) return;
+  try {
+    var r = await fpApi("/api/agents/remote?id=" + encodeURIComponent(id), { method: "DELETE", timeoutMs: 25000 });
+    if (!r || !r.ok) throw new Error((r && r.error) || "删除失败");
+    toast("已删除：" + id, "ok");
+    await refreshAgents(true);
+    await refreshAgentManager();
+  } catch (e) {
+    toast("删除失败：" + String((e && e.message) || e), "error");
+  }
+}
+$("#agentMgrBtn").addEventListener("click", openAgentManager);
+$("#mgrClose").addEventListener("click", closeAgentManager);
+$("#mgrRefresh").addEventListener("click", async function () {
+  try { await refreshAgents(true); } catch (e) {}
+  await refreshAgentManager();
+});
+$("#mgrSave").addEventListener("click", saveRemoteAgent);
+$("#mgrReset").addEventListener("click", resetMgrForm);
+$("#agentMgrModal").addEventListener("click", function (e) {
+  if (e.target === this) closeAgentManager();
+});
+$("#loginBtn").addEventListener("click", doLogin);
+$("#loginToken").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") { e.preventDefault(); doLogin(); }
+});
+$("#userBtn").addEventListener("click", function () {
+  var nm = CURRENT_USER ? (CURRENT_USER.name || CURRENT_USER.id) : "本机用户";
+  if (confirm("当前用户：" + nm + "\n\n确定退出登录吗？")) doLogout();
+});
+
+applyModeUi();
+adoptLegacyToken().then(function () { return loadMe(); }).then(function (ok) { if (ok) connectSSE(); });
 </script>
 </body>
 </html>`;
@@ -8584,6 +11201,7 @@ function pickLocalIp(queryAddr) {
   return (same || ips[0]).address;
 }
 function startMdns() {
+  if (IS_WORKER) return;
   if (!envFlag("MDNS", true) || (HOST !== "0.0.0.0" && HOST !== "::")) return;
   try {
     const sock = dgram.createSocket({ type: "udp4", reuseAddr: true });
@@ -8633,7 +11251,27 @@ function startMdns() {
   }
 }
 
-server.listen(PORT, HOST, () => {
+if (IS_WORKER && typeof process.on === "function") {
+  // Windows 下父进程直接 kill 不会触发 SIGTERM，这里用 IPC 通知 worker 优雅退出并回收 CLI 子进程。
+  process.on("message", (msg) => {
+    if (msg && msg.type === "shutdown") {
+      try { process.send({ type: "shutdown_ack" }); } catch { /* ignore */ }
+      shutdown();
+    }
+  });
+}
+
+server.listen(IS_WORKER ? 0 : PORT, IS_WORKER ? "127.0.0.1" : HOST, () => {
+  const addr = server.address();
+  const actualPort = addr && typeof addr === "object" ? addr.port : PORT;
+  if (IS_WORKER) {
+    console.log("agent-web worker 已启动: user=" + USER_ID + " port=" + actualPort + " cwd=" + CWD);
+    if (typeof process.send === "function") {
+      try { process.send({ type: "ready", port: actualPort, pid: process.pid, user: USER_ID }); } catch { /* ignore */ }
+    }
+    startAgentWatcher();
+    return;
+  }
   const tokenPart = TOKEN ? "/?token=" + encodeURIComponent(TOKEN) : "";
   const shown = HOST === "0.0.0.0" || HOST === "::" ? "127.0.0.1" : HOST;
   console.log("agent-web 已启动: http://" + shown + ":" + PORT + tokenPart);
@@ -8655,6 +11293,10 @@ server.listen(PORT, HOST, () => {
 });
 
 function shutdown() {
+  if (groupRun && groupRun.running) {
+    try { abortGroupRun(groupRun); } catch { /* ignore */ }
+  }
+  try { shutdownGroupContexts(); } catch { /* ignore */ }
   for (const b of piBridgeInstances) b.shutdown();
   for (const opencodeRt of opencodeContextList()) {
     if (opencodeRt && opencodeRt.run) {

@@ -6,8 +6,17 @@ node_modules/
 .pi-web-state.json
 .agent-web-history/
 .pi-web-history/
+# 多用户本地配置与用户数据（含令牌/工作区，不入库）
+users.json
+data/
+agent-gateway.log
 
 # 运行/演示产物（不属于源码）
 media/
 out/
 tts/
+
+# 本机运行脚本/本地智能体配置/会话状态（含本地路径或令牌，不入库）
+run-agent-*.cmd
+.agent-web-agents.json
+.omo/

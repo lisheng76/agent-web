@@ -1,6 +1,10 @@
 # agent-web
 
-**单文件、零第三方依赖的多智能体网页控制台**：用浏览器访问本机或局域网里的 Pi、Codex、OpenCode、Claude Code 等任意 CLI 智能体，自动发现、自动连接，同时提供工作区文件管理和网页预览。
+![version](https://img.shields.io/badge/version-v2.0.0-blue)
+
+**单文件、零第三方依赖的多智能体网页控制台**：用浏览器访问本机或局域网里的 Pi、Codex、OpenCode、Claude Code 等任意 CLI 智能体，自动发现、自动连接，同时提供工作区文件管理和网页预览；支持多用户网关（进程级隔离）与多智能体群聊。
+
+> 当前版本：**v2.0.0**（多用户网关 + 用户隔离 + 智能体群聊，详见 [CHANGELOG.md](CHANGELOG.md)）
 
 > 原名 `pi-web`，现更名为 **agent-web**。旧的 `PI_WEB_*` 环境变量、`~/.pi-web-state.json` 状态文件和 `x-pi-token` 请求头仍然兼容（详见[环境变量](#环境变量)）。
 >
@@ -26,6 +30,10 @@
 - **自适应网页**：桌面、平板、手机与横竖屏自适应布局；窄屏下顶栏自动拆分为两行，输入区与弹窗自适应视口，手机端文件面板以抽屉形式打开，触控设备自动增大点击区域。
 - **局域网访问**：监听 `0.0.0.0` 时打印所有局域网 IPv4 地址，并提供 `agentweb.local`（兼容 `piweb.local`）mDNS 解析。
 - **健壮性**：原子写入、工作区路径越界/符号链接逃逸防护、请求体与文件大小限制、SSE 心跳与重连、退出时清理子进程。
+- **多用户网关**：新增 `agent-gateway.mjs`，按用户令牌/Cookie 鉴权，为每个用户启动独立 worker 进程，拥有独立工作区、会话状态、历史存档与智能体配置；支持并发请求、空闲回收、崩溃重启与最大进程数限制。
+- **远程智能体**：智能体配置支持 `kind: "remote"`，可连接另一台 agent-web 实例（流式 SSE 协议）或 OpenAI 兼容服务；网页“智能体管理”中可添加、测试与删除。
+- **登录与智能体管理界面**：新增登录遮罩、HttpOnly Cookie 会话、用户菜单、智能体管理弹窗（探测状态、探测错误、测试连接、远程智能体表单），并统一深色/浅色令牌与移动端自适应样式。
+- **智能体调用修复**：模型探测为空时回退默认模型；调用时复用探测阶段解析出的绝对路径；新增 `POST /api/agents/test` 返回真实启动错误。
 
 ## 支持的智能体与流式输出
 
@@ -80,6 +88,48 @@ AGENT_WEB_TOKEN=your-secret PORT=8099 HOST=0.0.0.0 node agent-web.mjs
 
 打开 `http://127.0.0.1:8099/?token=your-secret`。前端会把令牌写入当前标签页的 `sessionStorage`，后续 API 和 SSE 请求自动携带。暴露到不可信网络时，建议同时使用 HTTPS 反向代理。
 
+### 多用户网关
+
+```bash
+# 准备用户配置后启动网关
+AGENT_WEB_USERS_FILE=./users.json PORT=8090 HOST=0.0.0.0 node agent-gateway.mjs
+```
+
+`users.json` 示例：
+
+```json
+{
+  "users": [
+    {
+      "id": "alice",
+      "name": "Alice",
+      "token": "alice-please-change-me",
+      "maxConcurrent": 4
+    },
+    {
+      "id": "bob",
+      "name": "Bob",
+      "tokenHash": "sha256:<sha256 hex of token>",
+      "workspace": "./data/bob/workspace"
+    }
+  ],
+  "defaults": {
+    "workspaceRoot": "./data",
+    "workerIdleMs": 1800000,
+    "maxWorkers": 16
+  }
+}
+```
+
+- 每个用户首次请求时懒启动一个独立 `agent-web.mjs` worker（`127.0.0.1` 随机端口），数据目录默认 `<workspaceRoot>/<id>/{workspace,state.json,history,agents.json}`。
+- 浏览器打开 `http://<host>:8090/` 会显示登录遮罩，输入令牌后由 `POST /api/login` 写入 `HttpOnly; SameSite=Lax` Cookie；旧的 `?token=` 链接或 `sessionStorage` 令牌会在页面加载时自动兑换为 Cookie 并从地址栏移除。
+- API 仍支持 `Authorization: Bearer <token>`、`X-Agent-Web-Token`、`?token=` 与 `agent_web_token` Cookie；预览页同时支持登录 Cookie。
+- 隔离边界：每个 worker 只拿到本用户令牌与目录配置（网关不会把 `users.json`/全部用户令牌透传给 worker）；文件 API 在 Windows 下按大小写不敏感比较路径并校验 `realpath`；Pi / Codex / OpenCode / Claude / Gemini 的原生历史会话按工作区 `cwd` 过滤，`/api/history/session` 与 `/api/history/switch` 同样校验会话归属，不能凭会话 ID 读取或切换到其他用户的会话。
+- 登录失败限速：同一来源 IP 5 分钟内失败 20 次后返回 429（`AGENT_WEB_LOGIN_MAX_FAILS` 可调）。
+- 空闲回收与网关退出时通过 IPC 通知 worker 优雅退出并回收其 CLI 子进程（Windows 下直接 kill 不会触发 `SIGTERM`）。
+- 未设置 `AGENT_WEB_USERS_FILE` / `AGENT_WEB_USERS` 时，网关以单用户兼容模式运行。
+- 详细设计与隔离边界见 [多用户网关与远程智能体设计](docs/多用户网关与远程智能体设计.md)。
+
 ## 环境变量
 
 `AGENT_WEB_*` 是新的变量名；带有旧前缀 `PI_WEB_*` 的变量仍然有效，若两者同时设置，`AGENT_WEB_*` 优先。
@@ -108,6 +158,14 @@ AGENT_WEB_TOKEN=your-secret PORT=8099 HOST=0.0.0.0 node agent-web.mjs
 | `GEMINI_HOME` / `GEMINI_DIR` / `GEMINI_CONFIG_DIR` | `~/.gemini` | Gemini CLI 配置目录，其下的 `tmp/<项目>/chats/` 自动作为历史会话来源；设置后优先读取该目录 |
 | `CLAUDE_CONFIG_DIR` / `CLAUDE_HOME` | `~/.claude` | Claude Code 配置目录，其下的 `projects/<编码后的项目路径>/*.jsonl` 自动作为历史会话来源；设置后优先读取该目录 |
 | `QWEN_HOME` / `QWEN_DIR` / `QWEN_CONFIG_DIR` | `~/.qwen` | Qwen Code 配置目录（Gemini 格式），设置后优先读取该目录 |
+| `AGENT_WEB_USERS_FILE` | 空 | 多用户网关的用户配置文件路径（JSON）；设置后启用多用户模式 |
+| `AGENT_WEB_USERS` | 空 | 内联用户配置 JSON（与 `AGENT_WEB_USERS_FILE` 二选一） |
+| `AGENT_WEB_TOKEN_HASH` | 空 | 令牌的 `sha256:<hex>` 哈希；与 `AGENT_WEB_TOKEN` 二选一（网关自动为每个 worker 注入） |
+| `AGENT_WEB_MAX_CONCURRENT` | `4` | 单用户最大并发对话数（由网关按用户注入） |
+| `AGENT_WEB_WORKER` | 关闭 | 内部使用：网关以 `1` 启动独立 worker（监听 `127.0.0.1:0` 并上报端口） |
+| `AGENT_WEB_MULTI_USER` | 关闭 | 内部使用：网关注入 `1`，worker 的 `/api/me` 据此报告 `multiUser: true` |
+| `AGENT_WEB_LOGIN_MAX_FAILS` | `20` | 网关登录限速：同一 IP 在 5 分钟窗口内允许的最大失败次数，超过返回 429 |
+| `AGENT_WEB_GROUP_TIMEOUT_SECONDS` | `600` | 群聊单个成员单轮回复的最长时间（秒） |
 
 ## 使用说明
 
@@ -117,6 +175,17 @@ AGENT_WEB_TOKEN=your-secret PORT=8099 HOST=0.0.0.0 node agent-web.mjs
 2. 输入消息，按 `Enter` 发送，`Shift+Enter` 换行。
 3. 点击 **停止** 中止当前会话；点击 **新建会话** 开启一个全新会话，原会话若正在运行会转入后台继续，多个会话可并行。
 4. 工具执行期间显示工具卡片；扩展请求弹出确认/选择/输入/编辑器对话框。
+
+### 智能体群聊
+
+顶部模式切换选择 **群聊**，顶部工具栏直接显示每个可用智能体的图标胶囊（头像 + 名称），**点击图标即可选中/取消该智能体**（可多选，点击即保存；选中的图标高亮并标出发言顺序 `#1/#2…`），选好后直接在同一输入框发消息即可与选中的智能体群聊。默认使用各智能体默认模型；点击工具栏的「⚙ 设置」可调整成员发言顺序、单独模型、发言方式（顺序 / 并行）与上下文共享。
+
+- **顺序依次发言**（默认）：每个成员每轮回答一次，按成员列表顺序执行；开启「共享群聊上下文」后，后发言的成员可以看到前面成员在本轮的回复。
+- **并行同时回答**：所有成员同时回复；共享上下文时各成员能看到此前轮次的群聊记录，但看不到本轮其他成员正在生成的回复。
+- **@定向提问**：在群聊输入框输入 `@` 会弹出智能体选择列表，**列出当前全部可用智能体（不只是已选中的群聊成员）**：已选成员标注 `群成员 #顺序`，未选成员标注「未选中·@后加入」（仅本轮临时参与回答，不改变已保存的成员配置），可按名称/ID 过滤，支持 ↑↓ 选择、Enter/Tab 确认、Esc 取消、触屏点击选择；确认后插入 `@成员名`，消息发送后只让被 @ 的成员回答本轮（`@` 可出现在消息任意位置，可 @ 多个成员；`@成员名`/`@智能体ID` 标记会从提示中移除）。未选择群成员时也可以直接 `@智能体` 发起对话。
+- 成员回复带智能体徽标；**流式渲染与单聊完全一致**：复用同一套 live 渲染（思考过程折叠块、工具调用块、富媒体复用、工具卡片 `tool_execution_*`、扩展 UI 对话框等），最终消息同样走 `renderMessage`/`assistantHtml` 渲染（含错误信息、思考过程折叠、工具调用、图片/音视频等），单个成员失败/超时只显示错误卡片，不中断其他成员。
+- 群聊会话与单智能体会话合并显示在 **历史** 列表中（带「群聊 · 成员名」徽标），可查看完整记录并切回继续对话；点击 **新会话** 开启新的群聊会话。
+- 每个用户 worker 内的群聊成员配置与会话记录相互独立；群聊成员使用独立运行时，不干扰单聊会话。成员单轮超时可用 `AGENT_WEB_GROUP_TIMEOUT_SECONDS` 调整（默认 600 秒）。
 
 ### 富媒体渲染
 
@@ -292,6 +361,42 @@ Gemini CLI 运行参数已带 `--session-id {{session_id}}`（首次）与 `--re
 
 `AGENT_DEFS` 上方有同样的接入约定注释，便于对照。
 
+## 远程智能体
+
+在用户自己的 `agents.json`（默认 `<数据目录>/agents.json`、`~/.agent-web-agents.json` 或工作区 `.agent-web-agents.json`）中声明 `kind: "remote"`，或通过网页顶部 **智能体 → 添加远程智能体** 填写表单：
+
+```json
+[
+  {
+    "id": "remote-lab",
+    "name": "实验室 agent-web",
+    "kind": "remote",
+    "protocol": "agent-web",
+    "url": "http://192.168.1.20:8090",
+    "token": "remote-token",
+    "remote_agent": "claude",
+    "models": [{ "id": "default", "label": "远端默认", "default": true }],
+    "timeout_seconds": 600
+  },
+  {
+    "id": "remote-openai",
+    "name": "Remote OpenAI",
+    "kind": "remote",
+    "protocol": "openai",
+    "url": "https://api.example.com",
+    "token": "sk-...",
+    "model": "gpt-4o-mini",
+    "models": [{ "id": "gpt-4o-mini", "label": "gpt-4o-mini", "default": true }]
+  }
+]
+```
+
+- `protocol: "agent-web"`：调用远端 `POST /api/remote/prompt`，以 SSE 流式转发 `record`（与本地智能体相同的 `message_update` / `tool_execution_*` / `agent_settled` 记录格式），远端新增 `{"type":"session","sessionId":...}`、`{"type":"done"}` 事件。
+- `protocol: "openai"`：调用 `POST {url}/v1/chat/completions`（`stream: true`），解析 `choices[].delta.content`。
+- 探测阶段会请求远端 `/api/agents` 或 `/v1/models`；探测失败仍标记可用并返回 `probeError`，可点 **测试** 重试。
+- 同一智能体同一时刻只允许一个运行中的远程对话；忙时返回 409。
+- 远端实例无需预先将目标智能体设为“当前智能体”，`/api/remote/prompt` 通过 `agent` 字段指定。
+
 ## 部署与守护
 
 ```bash
@@ -310,7 +415,28 @@ done
 
 ## 测试
 
-项目没有第三方测试框架依赖，使用语法检查、Node 临时服务集成测试和前端交互测试。已验证：
+项目没有第三方测试框架依赖，使用 Node 内置 `node:test` 与语法检查。**2026-12-19 实测结果**：
+
+```bash
+node --check agent-web.mjs
+node --check agent-gateway.mjs
+node --test test/integration.test.mjs
+```
+
+```text
+✔ 单用户：探测、调用、空模型回退、SSE、鉴权与文件安全
+✔ 多用户网关：隔离、鉴权、并发与空闲回收
+✔ 远程智能体：agent-web 协议、OpenAI 协议与探测失败回退
+tests 3 / pass 3 / fail 0 / duration ~47s
+```
+
+自动化覆盖：
+
+- 单用户：探测结果含 `bin` 与默认模型回退、`POST /api/agents/test`、流式对话与 SSE `agent_settled`、历史消息、文件读写、预览令牌、路径穿越/符号链接逃逸、401 与 Cookie 登录。
+- 多用户网关：未鉴权 401、`/api/me`、登录 Cookie、独立 workspace/state/history、跨用户路径拒绝、磁盘目录隔离、两用户同时对话无串流、12 路并发请求、空闲回收后自动重启。
+- 远程智能体：远端 agent-web 流式调用与两端历史、直接调用 `/api/remote/prompt`、OpenAI SSE 增量、探测失败回退默认模型与 `probeError`。
+
+历史手工/集成测试（旧版已验证项）：
 
 - `node --check agent-web.mjs` 与内嵌脚本提取后的语法检查；
 - 主页、SSE、文件 API、令牌鉴权；
@@ -364,10 +490,14 @@ done
 ## 项目结构
 
 ```text
-agent-web.mjs              单文件服务端 + 内嵌前端控制台
+agent-web.mjs              单文件服务端 + 内嵌前端控制台（worker）
+agent-gateway.mjs          多用户网关（鉴权 + 每用户独立 worker 池）
 README.md                  项目说明
 docs/设计文档.md           需求、架构、详细设计、代码设计、测试与运维
+docs/多用户网关与远程智能体设计.md  多用户、隔离、并发、远程智能体、UI 与测试设计
 docs/富媒体渲染与文件预览.md  Markdown / 公式 / 图片 / 音频 / 视频渲染与预览说明
+test/integration.test.mjs  基于 node:test 的端到端集成测试
+test/fake-agent.mjs        测试用假 CLI 智能体
 agents.example.json        自定义智能体配置示例
 ```
 
@@ -376,7 +506,8 @@ agents.example.json        自定义智能体配置示例
 ## 已知限制
 
 - 单文件设计便于部署，但服务端与前端代码耦合在一个文件中，继续扩展时建议拆分模块。
-- 未实现用户体系、权限分级、速率限制和审计日志；公网部署前应补充。
+- 多用户网关采用“每用户一个 worker 进程”，用户数很多时内存占用线性增长；默认最多 16 个 worker，空闲自动回收。用户配置目前为文件管理，未实现后台注册、细粒度 RBAC、速率限制与审计日志；公网部署前应补充。
+- 单用户内部同一智能体同一时刻只运行一个前台对话，其他会话可转入后台或换用其他智能体并行。
 - 预览页沙箱下 `localStorage` 使用内存兜底，刷新后不保留；如页面需要持久存储，应改为同源独立部署。
 - 流式输出依赖各智能体的增量接口；对方不提供增量时（如旧版 Codex CLI），只能按完成事件整段输出。
 - 仅有通用存档的智能体会话不能续接到智能体自身的会话存储，仅保存和展示历史消息。

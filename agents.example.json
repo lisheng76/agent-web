@@ -17,5 +17,33 @@
     },
     "timeout_seconds": 600,
     "description": "示例：任意 CLI 智能体，复制为 ~/.agent-web-agents.json 后修改"
+  },
+  {
+    "id": "remote-agent-web",
+    "name": "远程 agent-web",
+    "kind": "remote",
+    "protocol": "agent-web",
+    "url": "http://192.168.1.20:8090",
+    "token": "remote-token",
+    "remote_agent": "claude",
+    "models": [
+      { "id": "default", "label": "远端默认", "default": true }
+    ],
+    "timeout_seconds": 600,
+    "description": "示例：连接另一台 agent-web 实例上的智能体（流式 SSE）"
+  },
+  {
+    "id": "remote-openai",
+    "name": "远程 OpenAI 兼容",
+    "kind": "remote",
+    "protocol": "openai",
+    "url": "https://api.example.com",
+    "token": "sk-change-me",
+    "model": "gpt-4o-mini",
+    "models": [
+      { "id": "gpt-4o-mini", "label": "gpt-4o-mini", "default": true }
+    ],
+    "timeout_seconds": 600,
+    "description": "示例：OpenAI 兼容 /v1/chat/completions 流式接口"
   }
 ]
