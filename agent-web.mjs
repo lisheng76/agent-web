@@ -816,9 +816,9 @@ const KNOWN_AGENT_SPECS = [
     id: "gemini",
     name: "Gemini CLI",
     command: "gemini",
-    args: ["--session-id", "{{session_id}}", "-p", "{{prompt}}"],
-    continueArgs: ["--resume", "{{session_id}}", "-p", "{{prompt}}"],
-    promptVia: "arg",
+    args: ["--session-id", "{{session_id}}", "-p", ""],
+    continueArgs: ["--resume", "{{session_id}}", "-p", ""],
+    promptVia: "stdin",
     inputFormat: "text",
     kind: "cli",
     source: "自动发现",
@@ -879,9 +879,9 @@ const KNOWN_AGENT_SPECS = [
     id: "dsh",
     name: "DeepSeek Harness",
     command: "dsh",
-    args: ["--profile", "headless", "--permission-mode", "danger-full-access", "--json", "{{prompt}}"],
-    continueArgs: ["--profile", "headless", "--permission-mode", "danger-full-access", "--json", "--session-id", "{{session_id}}", "{{prompt}}"],
-    promptVia: "arg",
+    args: ["--profile", "headless", "--permission-mode", "danger-full-access", "--json"],
+    continueArgs: ["--profile", "headless", "--permission-mode", "danger-full-access", "--json", "--session-id", "{{session_id}}"],
+    promptVia: "stdin",
     inputFormat: "stream-json",
     kind: "cli",
     source: "自动发现",
@@ -1401,6 +1401,40 @@ function quoteCmdArg(value) {
   if (/^[A-Za-z0-9_./:\\-]+$/.test(s)) return s;
   return '"' + s.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, "$&$&") + '"';
 }
+function resolveWindowsCmdShim(bin) {
+  if (!IS_WINDOWS) return null;
+  const ext = path.extname(String(bin || "")).toLowerCase();
+  if (ext !== ".cmd" && ext !== ".bat") return null;
+  let text;
+  try {
+    text = fs.readFileSync(bin, "utf8");
+  } catch {
+    return null;
+  }
+  let target = "";
+  const re = /"?%?~?dp0%?\\([^"\r\n]+)"?/gi;
+  let m;
+  while ((m = re.exec(text))) {
+    const rel = m[1].trim();
+    if (!rel || /^node(\.exe)?$/i.test(rel) || /\.(cmd|bat)$/i.test(rel)) continue;
+    target = rel;
+  }
+  if (!target) return null;
+  const abs = path.resolve(path.dirname(bin), target);
+  try {
+    if (!fs.statSync(abs).isFile()) return null;
+  } catch {
+    return null;
+  }
+  const te = path.extname(abs).toLowerCase();
+  if (te === ".js" || te === ".mjs" || te === ".cjs") {
+    return { command: process.execPath, prefixArgs: [abs] };
+  }
+  if (te === ".exe" || te === ".com") {
+    return { command: abs, prefixArgs: [] };
+  }
+  return null;
+}
 function spawnCommand(bin, args, options = {}) {
   const argv = Array.isArray(args) ? args : [];
   const opts = Object.assign(
@@ -1409,6 +1443,9 @@ function spawnCommand(bin, args, options = {}) {
   );
   const ext = IS_WINDOWS ? path.extname(String(bin || "")).toLowerCase() : "";
   if (IS_WINDOWS && (ext === ".cmd" || ext === ".bat")) {
+    // 优先解析 npm .cmd 垫片直接启动目标 node 脚本/可执行文件，绕开 cmd.exe 的 8191 字符命令行上限。
+    const shim = resolveWindowsCmdShim(bin);
+    if (shim) return spawn(shim.command, [...shim.prefixArgs, ...argv], opts);
     // 通过 cmd.exe 启动 .cmd/.bat，再用 /s 规则包一层引号，参数里的 & | < > 等保持字面值。
     const line = [bin, ...argv].map(quoteCmdArg).join(" ");
     const comspec = process.env.ComSpec || "cmd.exe";
@@ -2930,7 +2967,8 @@ function startExternalPrompt(agentId, text, opts) {
       if (opencodeV2) args.push("--thinking");
       args.push(...explicitModel);
       if (rt.sessionId) args.push("--session", rt.sessionId);
-      args.push("--", text);
+      // 长提示词（例如群聊共享上下文）走 stdin，避免 Windows 命令行长度上限。
+      if (Buffer.byteLength(text, "utf8") <= 6000) args.push("--", text);
     }
 
     let proc;
@@ -2947,6 +2985,13 @@ function startExternalPrompt(agentId, text, opts) {
       if (agentId === "codex") {
         try {
           proc.stdin.write(text + "\n");
+          proc.stdin.end();
+        } catch {
+          /* ignore */
+        }
+      } else if (Buffer.byteLength(text, "utf8") > 6000) {
+        try {
+          proc.stdin.write(text);
           proc.stdin.end();
         } catch {
           /* ignore */

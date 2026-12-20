@@ -1,5 +1,18 @@
 # 更新日志
 
+## v2.3.1（2026-12-21）
+
+### 修复
+- **Windows 群聊长提示词失败**：群聊共享上下文变长后（超过 cmd.exe 8191 字符命令行上限），通过 `.cmd` 包装器以命令行参数接收提示词的智能体（OpenCode、Gemini CLI、DeepSeek Harness）启动失败，显示 GBK 乱码（实际为 cmd.exe 的“命令行太长。”）：
+  - `spawnCommand` 在 Windows 上优先解析 npm `.cmd` / `.bat` 垫片，直接启动底层 node 脚本或可执行文件，绕开 cmd.exe 命令行长度上限；
+  - Gemini CLI 改为 `promptVia: "stdin"`（`-p ""` + stdin 传入提示词）；
+  - DeepSeek Harness 改为 `promptVia: "stdin"`（`dsh headless` 从 stdin 读取任务）；
+  - OpenCode V1 CLI 提示词超过 6000 字节时改由 stdin 传入，不再拼到 `-- <prompt>` 参数里。
+
+### 验证
+- 独立实例发送 12623 字符群聊长消息：OpenCode、Gemini CLI、DeepSeek Harness 均正常回复；
+- 同一群聊第二轮测试三者均正常续接会话并回复。
+
 ## v2.3.0（2026-12-20）
 
 ### 新增
