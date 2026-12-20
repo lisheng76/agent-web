@@ -1,10 +1,10 @@
 # agent-web
 
-![version](https://img.shields.io/badge/version-v2.3.1-blue)
+![version](https://img.shields.io/badge/version-v2.3.2-blue)
 
 **单文件、零第三方依赖的多智能体网页控制台**：用浏览器访问本机或局域网里的 Pi、Codex、OpenCode、Claude Code、WorkBuddy Code、DeepSeek Harness 等任意 CLI 智能体，自动发现、自动连接，同时提供工作区文件管理和网页预览；支持多用户网关（进程级隔离）、多智能体群聊与远程生成文件回传渲染。
 
-> 当前版本：**v2.3.1**（修复 Windows 群聊长提示词触发命令行长度上限导致 OpenCode / Gemini CLI / DeepSeek Harness 无法回复，详见 [CHANGELOG.md](CHANGELOG.md)）
+> 当前版本：**v2.3.2**（改用命令行提示词长度预算方案修复 Windows 群聊长上下文失败，保持原有 CLI 调用方式，详见 [CHANGELOG.md](CHANGELOG.md)）
 
 > 原名 `pi-web`，现更名为 **agent-web**。旧的 `PI_WEB_*` 环境变量、`~/.pi-web-state.json` 状态文件和 `x-pi-token` 请求头仍然兼容（详见[环境变量](#环境变量)）。
 >

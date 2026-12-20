@@ -816,9 +816,9 @@ const KNOWN_AGENT_SPECS = [
     id: "gemini",
     name: "Gemini CLI",
     command: "gemini",
-    args: ["--session-id", "{{session_id}}", "-p", ""],
-    continueArgs: ["--resume", "{{session_id}}", "-p", ""],
-    promptVia: "stdin",
+    args: ["--session-id", "{{session_id}}", "-p", "{{prompt}}"],
+    continueArgs: ["--resume", "{{session_id}}", "-p", "{{prompt}}"],
+    promptVia: "arg",
     inputFormat: "text",
     kind: "cli",
     source: "自动发现",
@@ -879,9 +879,9 @@ const KNOWN_AGENT_SPECS = [
     id: "dsh",
     name: "DeepSeek Harness",
     command: "dsh",
-    args: ["--profile", "headless", "--permission-mode", "danger-full-access", "--json"],
-    continueArgs: ["--profile", "headless", "--permission-mode", "danger-full-access", "--json", "--session-id", "{{session_id}}"],
-    promptVia: "stdin",
+    args: ["--profile", "headless", "--permission-mode", "danger-full-access", "--json", "{{prompt}}"],
+    continueArgs: ["--profile", "headless", "--permission-mode", "danger-full-access", "--json", "--session-id", "{{session_id}}", "{{prompt}}"],
+    promptVia: "arg",
     inputFormat: "stream-json",
     kind: "cli",
     source: "自动发现",
@@ -1401,39 +1401,29 @@ function quoteCmdArg(value) {
   if (/^[A-Za-z0-9_./:\\-]+$/.test(s)) return s;
   return '"' + s.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, "$&$&") + '"';
 }
-function resolveWindowsCmdShim(bin) {
-  if (!IS_WINDOWS) return null;
-  const ext = path.extname(String(bin || "")).toLowerCase();
-  if (ext !== ".cmd" && ext !== ".bat") return null;
-  let text;
-  try {
-    text = fs.readFileSync(bin, "utf8");
-  } catch {
-    return null;
+const WIN_CMD_PROMPT_MAX_CHARS = 6500;
+function clampPromptText(text, maxChars) {
+  const s = String(text || "");
+  const max = Math.floor(Number(maxChars) || 0);
+  if (max <= 0 || s.length <= max) return s;
+  const marker = "\n…（提示词过长，已截断）…\n";
+  const keep = Math.max(0, max - marker.length);
+  if (keep < 200) return s.slice(0, max);
+  const head = Math.ceil(keep * 0.6);
+  const tail = keep - head;
+  return s.slice(0, head) + marker + (tail > 0 ? s.slice(s.length - tail) : "");
+}
+function limitWindowsArgPrompt(text) {
+  if (!IS_WINDOWS) return text;
+  return clampPromptText(text, WIN_CMD_PROMPT_MAX_CHARS);
+}
+function promptUsesCommandLineArg(agentId, spec) {
+  if (spec) {
+    if (spec.adapter === "claude") return false;
+    if (spec.promptVia === "arg") return true;
+    return [...(spec.args || []), ...(spec.continueArgs || [])].some((a) => /\{\{\s*prompt\s*\}\}/.test(String(a)));
   }
-  let target = "";
-  const re = /"?%?~?dp0%?\\([^"\r\n]+)"?/gi;
-  let m;
-  while ((m = re.exec(text))) {
-    const rel = m[1].trim();
-    if (!rel || /^node(\.exe)?$/i.test(rel) || /\.(cmd|bat)$/i.test(rel)) continue;
-    target = rel;
-  }
-  if (!target) return null;
-  const abs = path.resolve(path.dirname(bin), target);
-  try {
-    if (!fs.statSync(abs).isFile()) return null;
-  } catch {
-    return null;
-  }
-  const te = path.extname(abs).toLowerCase();
-  if (te === ".js" || te === ".mjs" || te === ".cjs") {
-    return { command: process.execPath, prefixArgs: [abs] };
-  }
-  if (te === ".exe" || te === ".com") {
-    return { command: abs, prefixArgs: [] };
-  }
-  return null;
+  return agentId === "opencode" && !opencodeV2;
 }
 function spawnCommand(bin, args, options = {}) {
   const argv = Array.isArray(args) ? args : [];
@@ -1443,9 +1433,6 @@ function spawnCommand(bin, args, options = {}) {
   );
   const ext = IS_WINDOWS ? path.extname(String(bin || "")).toLowerCase() : "";
   if (IS_WINDOWS && (ext === ".cmd" || ext === ".bat")) {
-    // 优先解析 npm .cmd 垫片直接启动目标 node 脚本/可执行文件，绕开 cmd.exe 的 8191 字符命令行上限。
-    const shim = resolveWindowsCmdShim(bin);
-    if (shim) return spawn(shim.command, [...shim.prefixArgs, ...argv], opts);
     // 通过 cmd.exe 启动 .cmd/.bat，再用 /s 规则包一层引号，参数里的 & | < > 等保持字面值。
     const line = [bin, ...argv].map(quoteCmdArg).join(" ");
     const comspec = process.env.ComSpec || "cmd.exe";
@@ -2967,8 +2954,7 @@ function startExternalPrompt(agentId, text, opts) {
       if (opencodeV2) args.push("--thinking");
       args.push(...explicitModel);
       if (rt.sessionId) args.push("--session", rt.sessionId);
-      // 长提示词（例如群聊共享上下文）走 stdin，避免 Windows 命令行长度上限。
-      if (Buffer.byteLength(text, "utf8") <= 6000) args.push("--", text);
+      args.push("--", limitWindowsArgPrompt(text));
     }
 
     let proc;
@@ -2985,13 +2971,6 @@ function startExternalPrompt(agentId, text, opts) {
       if (agentId === "codex") {
         try {
           proc.stdin.write(text + "\n");
-          proc.stdin.end();
-        } catch {
-          /* ignore */
-        }
-      } else if (Buffer.byteLength(text, "utf8") > 6000) {
-        try {
-          proc.stdin.write(text);
           proc.stdin.end();
         } catch {
           /* ignore */
@@ -3453,7 +3432,7 @@ function startGenericAgentPrompt(agentId, rt, text, model, bin, spec) {
   // 不支持会话续接的 CLI 也要有本地会话 ID，保证运行过的会话能进入历史列表。
   if (!rt.sessionId && !rt.localSessionId) rt.localSessionId = "web-" + randomUUID();
   const useContinue = hadSession && (spec.adapter === "claude" || (spec.continueArgs || []).length > 0);
-  const args = genericArgsFor(agentId, spec, rt, text, model, useContinue);
+  const args = genericArgsFor(agentId, spec, rt, spec.promptVia === "arg" ? limitWindowsArgPrompt(text) : text, model, useContinue);
 
   let proc;
   try {
@@ -6026,14 +6005,28 @@ function groupAssistantText(msg) {
     .filter(Boolean)
     .join("\n");
 }
-function groupContextPrompt(userText, transcript, selfAgentId, members, round) {
+function groupContextPrompt(userText, transcript, selfAgentId, members, round, maxChars) {
+  const limit = Math.floor(Number(maxChars) || 0);
   const selfName = groupMemberName(selfAgentId);
   const memberNames = members.map((m) => groupMemberName(m.agentId)).join("、");
-  const parts = [];
-  parts.push("你正在参与一个多智能体群聊，群成员有：" + memberNames + "。");
-  parts.push("当前用户的最新消息如下：\n" + userText);
+  const header = "你正在参与一个多智能体群聊，群成员有：" + memberNames + "。";
+  const prefix = "当前用户的最新消息如下：\n";
+  const historyHeader = "以下是之前的群聊记录（越靠后越新）：\n";
+  const footer = "请你以「" + selfName + "」的身份，结合以上上下文回复用户；不要冒充其他成员，不要复述其他人的原话。";
+  let latest = String(userText || "");
+  if (limit > 0) {
+    const fixed = header.length + footer.length + prefix.length + 8;
+    const userMax = Math.max(100, limit - fixed - 300);
+    if (latest.length > userMax) latest = clampPromptText(latest, userMax);
+  }
+  const parts = [header, prefix + latest];
   const others = transcript.filter((m) => m && m.agentId !== selfAgentId && (m.role === "assistant" || m.role === "user"));
   let budget = GROUP_CONTEXT_MAX_CHARS;
+  if (limit > 0) {
+    const used = header.length + prefix.length + latest.length + footer.length + 8;
+    const avail = limit - used - historyHeader.length - 2;
+    budget = Math.max(0, Math.min(budget, avail));
+  }
   const lines = [];
   for (let i = others.length - 1; i >= 0; i--) {
     const m = others[i];
@@ -6047,10 +6040,11 @@ function groupContextPrompt(userText, transcript, selfAgentId, members, round) {
     lines.unshift(line);
   }
   if (lines.length) {
-    parts.push("以下是之前的群聊记录（越靠后越新）：\n" + lines.join("\n\n"));
+    parts.push(historyHeader + lines.join("\n\n"));
   }
-  parts.push("请你以「" + selfName + "」的身份，结合以上上下文回复用户；不要冒充其他成员，不要复述其他人的原话。");
-  return parts.join("\n\n");
+  parts.push(footer);
+  const out = parts.join("\n\n");
+  return limit > 0 ? clampPromptText(out, limit) : out;
 }
 async function runGroupMember(parentG, member, userText, transcript, members) {
   const agentId = member.agentId;
@@ -6291,13 +6285,16 @@ async function runGroupTurn(body) {
     if (g.aborted) return;
     const agentId = member.agentId;
     const agentName = groupMemberName(agentId);
+    const memberSpec = GENERIC_SPECS.get(agentId) || null;
+    const maxPromptChars = IS_WINDOWS && promptUsesCommandLineArg(agentId, memberSpec) ? WIN_CMD_PROMPT_MAX_CHARS : 0;
     let prompt = promptText;
     if (shared) {
       const prior = mode === "parallel"
         ? priorTranscript
         : groupSession.messages.slice(0, roundStartIndex).concat(groupSession.messages.slice(roundStartIndex + 1));
-      prompt = groupContextPrompt(promptText, prior, agentId, contextMembers, g.round);
+      prompt = groupContextPrompt(promptText, prior, agentId, contextMembers, g.round, maxPromptChars);
     }
+    if (maxPromptChars) prompt = clampPromptText(prompt, maxPromptChars);
     // 把当前成员标记为进行中（供状态查询/界面显示）
     if (!g.activeAgents) g.activeAgents = [];
     g.activeAgents[index] = agentId;

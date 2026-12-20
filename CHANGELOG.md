@@ -1,5 +1,19 @@
 # 更新日志
 
+## v2.3.2（2026-12-21）
+
+### 变更（换用命令行提示词长度预算方案）
+- 回退 v2.3.1 的 CLI 调用方式改动（不再修改 Gemini CLI / DeepSeek Harness 的 `promptVia`，不再把 OpenCode 长提示词改走 stdin，也不再解析 Windows `.cmd` 垫片），恢复原有命令行参数调用方式；
+- 改为在 Windows 上对**通过命令行参数接收提示词**的智能体（OpenCode V1、Gemini CLI、DeepSeek Harness 以及自定义 `prompt_via: "arg"` 的 CLI）实施提示词长度预算：
+  - 新增 `WIN_CMD_PROMPT_MAX_CHARS = 6500` 与 `clampPromptText()`，保证拼接后的命令不超过 cmd.exe 的 8191 字符上限；
+  - 群聊 `groupContextPrompt()` 支持按成员限制总长度：优先保留最新用户消息，历史上下文在剩余预算内从新到旧填充；
+  - 单聊长提示词在传给命令行参数前同样做安全截断（界面和历史记录仍保留完整原文）。
+
+### 验证
+- 独立实例发送 12623 字符群聊长消息：OpenCode、Gemini CLI、DeepSeek Harness 均正常回复；
+- 同一群聊第二轮测试三者均正常续接会话并回复；
+- 集成测试 5/5 通过。
+
 ## v2.3.1（2026-12-21）
 
 ### 修复
