@@ -875,6 +875,23 @@ const KNOWN_AGENT_SPECS = [
     ],
     timeoutSeconds: 600,
   },
+  {
+    id: "dsh",
+    name: "DeepSeek Harness",
+    command: "dsh",
+    args: ["--profile", "headless", "--permission-mode", "danger-full-access", "--json", "{{prompt}}"],
+    continueArgs: ["--profile", "headless", "--permission-mode", "danger-full-access", "--json", "--session-id", "{{session_id}}", "{{prompt}}"],
+    promptVia: "arg",
+    inputFormat: "stream-json",
+    kind: "cli",
+    source: "自动发现",
+    description: "DeepSeek Harness CLI（dsh headless，NDJSON 事件流，支持会话续接）",
+    probeVersion: true,
+    models: [
+      { id: "default", label: "默认模型", default: true },
+    ],
+    timeoutSeconds: 600,
+  },
 ];
 
 const AGENT_CONFIG_FILES = (function () {
@@ -3099,7 +3116,8 @@ function handleGenericContentBlock(rt, agentId, block) {
   } else if (type === "tool_result" || type === "toolResult") {
     const id = block.tool_use_id || block.toolCallId || block.callId || block.id || "";
     const out = extractGenericText(block.content ?? block.output ?? block.result);
-    emitGenericToolEnd(rt, id, block.name || block.toolName || "", out, !!(block.is_error || block.isError));
+    const isError = !!(block.is_error || block.isError || String(block.status || "").toLowerCase() === "error" || block.error);
+    emitGenericToolEnd(rt, id, block.name || block.tool || block.toolName || "", out, isError);
   }
 }
 function handleGenericJsonLine(rt, agentId, rawLine) {
@@ -3114,6 +3132,26 @@ function handleGenericJsonLine(rt, agentId, rawLine) {
   if (!ev || typeof ev !== "object") {
     const clean = sanitizeCliText(rawLine);
     if (clean.trim()) rt.appendText(clean);
+    return;
+  }
+
+  // DeepSeek Harness (dsh --json) 事件：session / thinking / tool_call
+  if (ev.type === "session" && typeof ev.sessionId === "string" && ev.sessionId) {
+    if (rt.sessionId !== ev.sessionId) {
+      rt.sessionId = ev.sessionId;
+      rt.localSessionId = null;
+      persistExternalState();
+    }
+    return;
+  }
+  if (ev.type === "thinking" && typeof ev.text === "string") {
+    if (ev.text) appendGenericThinkingChunk(rt, ev.text, true);
+    return;
+  }
+  if (ev.type === "tool_call") {
+    const id = ev.callId || ev.toolCallId || ev.id || "tool-" + randomUUID();
+    const name = ev.tool || ev.name || ev.toolName || "tool";
+    emitGenericToolStart(rt, agentId, id, name, ev.input ?? ev.arguments ?? ev.args ?? {});
     return;
   }
 

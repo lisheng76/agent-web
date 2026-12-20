@@ -1,6 +1,6 @@
 {
   "name": "agent-web",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "description": "Single-file, zero-dependency multi-agent web console with multi-user gateway, user isolation and multi-agent group chat",
   "bin": {

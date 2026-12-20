@@ -1,5 +1,20 @@
 # 更新日志
 
+## v2.3.0（2026-12-20）
+
+### 新增
+- 内置 **DeepSeek Harness CLI**（`@deepseek-ai/dsh`，命令 `dsh`）自动识别与调用：
+  - 新增内置规格 `dsh`（名称 DeepSeek Harness），自动探测 PATH 中的 `dsh` / `dsh.cmd`，通过 `--version` 展示版本；
+  - 使用 `dsh --profile headless --permission-mode danger-full-access --json {{prompt}}` 调用，读取 NDJSON 事件流；
+  - 会话续接：首次运行从 `session` 事件保存 `sessionId`，后续轮次通过 `--session-id {{session_id}}` 恢复同一 DeepSeek Harness 会话；
+  - 新增 dsh 事件解析：`session`、`thinking`、`tool_call`、`tool_result`（识别 `status: "error"` 与 `error` 字段标记工具失败）；
+  - 说明：`dsh headless --json` 仅在步骤提交时投影 `thinking` / `text` 事件，属于步骤级事件流而非逐 token 流式。
+- README 支持智能体表格与特性说明同步补充 DeepSeek Harness。
+
+### 验证
+- 本机 `dsh` 0.3.0-rc.4 被自动发现：`/api/agents` 返回 `dsh | DeepSeek Harness | available=true`；
+- 通过 agent-web API 实测两轮对话，第二轮成功续接第一轮会话上下文。
+
 ## v2.2.0（2026-12-20）
 
 ### 新增
