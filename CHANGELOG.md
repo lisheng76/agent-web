@@ -1,5 +1,26 @@
 # 更新日志
 
+## v2.3.3（2026-12-21）
+
+### 新增
+- 内置 **Prime Agent CLI**（`prime-agent`，RLM Harness）自动识别与调用：
+  - 新增内置规格 `prime-agent`（名称 Prime Agent），自动探测 PATH 中的 `prime-agent` / `prime-agent.cmd`，通过 `--version` 展示版本；
+  - 使用 `prime-agent --mode json --offline`，提示词通过 stdin 传入，读取 Pi 兼容 NDJSON 事件流；
+  - 新增事件解析：`session`（记录会话 ID）、`message_update`（`thinking_delta` / `text_delta` 流式增量）、`tool_execution_start` / `tool_execution_end`、`message_end` 兜底；
+  - 会话续接：后续轮次通过 `--resume {{session_id}}` 恢复 Prime Agent 会话；
+  - README 支持智能体表格与特性说明同步补充 Prime Agent。
+
+### 优化（手机端群聊界面）
+- 顶部状态圆点群聊时随 `GROUP_RUNNING` 变色/脉冲（与单聊一致），单聊/群聊切换时同步刷新；
+- 手机端群聊成员列表更紧凑：成员芯片缩小头像/字号/间距并自动换行；
+- 手机端群聊设置按钮（⚙）移到「群聊」按钮右侧，成员芯片紧接其后依次排列，并恢复显示成员全称与发言序号 `#N`。
+
+### 验证
+- 本机 `prime-agent` 0.10.10 被自动发现：`/api/agents` 返回 `prime-agent | Prime Agent | available=true`；
+- 单聊流式思考/文本、第二轮 `--resume` 会话续接以及群聊成员回复均正常；
+- 手机端长群聊提示词（12623 字符）测试 OpenCode / Gemini CLI / DeepSeek Harness 均正常回复；
+- 集成测试 5/5 通过。
+
 ## v2.3.2（2026-12-21）
 
 ### 变更（换用命令行提示词长度预算方案）

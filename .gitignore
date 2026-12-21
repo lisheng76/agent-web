@@ -20,3 +20,4 @@ tts/
 run-agent-*.cmd
 .agent-web-agents.json
 .omo/
+.aider*

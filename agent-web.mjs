@@ -892,6 +892,23 @@ const KNOWN_AGENT_SPECS = [
     ],
     timeoutSeconds: 600,
   },
+  {
+    id: "prime-agent",
+    name: "Prime Agent",
+    command: "prime-agent",
+    args: ["--mode", "json", "--offline"],
+    continueArgs: ["--mode", "json", "--offline", "--resume", "{{session_id}}"],
+    promptVia: "stdin",
+    inputFormat: "stream-json",
+    kind: "cli",
+    source: "自动发现",
+    description: "Prime Agent CLI（RLM Harness，--mode json NDJSON 事件流，支持会话续接）",
+    probeVersion: true,
+    models: [
+      { id: "default", label: "默认模型", default: true },
+    ],
+    timeoutSeconds: 600,
+  },
 ];
 
 const AGENT_CONFIG_FILES = (function () {
@@ -3159,12 +3176,50 @@ function handleGenericJsonLine(rt, agentId, rawLine) {
     return;
   }
 
-  // DeepSeek Harness (dsh --json) 事件：session / thinking / tool_call
-  if (ev.type === "session" && typeof ev.sessionId === "string" && ev.sessionId) {
-    if (rt.sessionId !== ev.sessionId) {
-      rt.sessionId = ev.sessionId;
-      rt.localSessionId = null;
-      persistExternalState();
+  // DeepSeek Harness (dsh --json) / Prime Agent (Pi 兼容) session 事件：记录原生会话 ID
+  if (ev.type === "session") {
+    const sid = typeof ev.sessionId === "string" && ev.sessionId
+      ? ev.sessionId
+      : (typeof ev.id === "string" && ev.id && ev.version != null ? ev.id : "");
+    if (sid) {
+      if (rt.sessionId !== sid) {
+        rt.sessionId = sid;
+        rt.localSessionId = null;
+        persistExternalState();
+      }
+      return;
+    }
+  }
+  // Prime Agent / Pi --mode json 事件流：message_update / tool_execution_*
+  if (ev.type === "message_update" && ev.assistantMessageEvent && typeof ev.assistantMessageEvent === "object") {
+    const ae = ev.assistantMessageEvent;
+    const at = String(ae.type || "");
+    if (at === "text_delta" && typeof ae.delta === "string") appendGenericTextChunk(rt, ae.delta, true);
+    else if (at === "thinking_delta" && typeof ae.delta === "string") appendGenericThinkingChunk(rt, ae.delta, true);
+    else if (at === "text_start") rt.genericStreamText = "";
+    else if (at === "thinking_start") rt.genericStreamThink = "";
+    return;
+  }
+  if (ev.type === "tool_execution_start") {
+    const id = ev.toolCallId || "tool-" + randomUUID();
+    emitGenericToolStart(rt, agentId, id, ev.toolName || "tool", ev.args ?? {});
+    return;
+  }
+  if (ev.type === "tool_execution_end") {
+    const id = ev.toolCallId || "";
+    const out = extractGenericText(ev.result ?? ev.output ?? "");
+    emitGenericToolEnd(rt, id, ev.toolName || "", out, !!ev.isError);
+    return;
+  }
+  if (ev.type === "message_end" && ev.message && ev.message.role === "assistant") {
+    const blocks = Array.isArray(ev.message.content) ? ev.message.content : [];
+    if (!rt.thinkText) {
+      const think = blocks.filter((b) => b && b.type === "thinking").map((b) => b.thinking || "").join("");
+      if (think) appendGenericThinkingChunk(rt, think, false);
+    }
+    if (!rt.text) {
+      const text = blocks.filter((b) => b && b.type === "text").map((b) => b.text || "").join("");
+      if (text) appendGenericTextChunk(rt, text, false);
     }
     return;
   }
@@ -7313,12 +7368,16 @@ footer{position:relative;border-top:1px solid var(--line);background:var(--panel
   .hd-pickers{flex-wrap:wrap;gap:5px}
   .mode-toggle{padding:1px;border-radius:8px}
   .mode-btn{padding:4px 8px;font-size:.74rem}
-  .group-bar{justify-content:flex-start;width:100%;gap:4px;flex-wrap:nowrap}
-  .group-chips{justify-content:flex-start;flex:1 1 auto;gap:3px}
-  .group-chip{min-height:30px;font-size:.78rem;padding:1px 8px 1px 3px;gap:4px}
-  .group-chip .agent-avatar{width:22px;height:22px;font-size:.68rem}
+  .group-bar{display:contents}
+  .group-bar[hidden]{display:none}
+  .group-chips{display:contents}
+  #dot{order:0}
+  .mode-toggle{order:1}
+  #groupBtn{order:2;width:30px;height:30px;min-height:30px;padding:0;display:inline-grid;place-items:center;font-size:.9rem}
+  .group-chip{order:3;min-height:26px;font-size:.68rem;padding:0 6px 0 2px;gap:3px;line-height:1.1;border-width:1px}
+  .group-chip .agent-avatar{width:18px;height:18px;font-size:.56rem}
+  .group-chip .gorder-num{font-size:.58rem;margin-left:0}
   .gbtn-label{display:none}
-  #groupBtn{width:32px;height:30px;min-height:30px;padding:0;display:inline-grid;place-items:center;font-size:.9rem}
   .group-dialog{max-width:100%;height:calc(100dvh - 16px);max-height:calc(100dvh - 16px);border-radius:14px}
   .group-body{padding:10px 12px}
   .gmember-row{padding:8px;gap:6px}
@@ -9109,7 +9168,9 @@ document.addEventListener("click", function (e) {
 
 function updateDot() {
   var d = $("#dot");
-  d.className = "dot" + (netOn ? " on" : "") + (isRunning ? " busy" : "");
+  if (!d) return;
+  var running = CHAT_MODE === "group" ? !!GROUP_RUNNING : isRunning;
+  d.className = "dot" + (netOn ? " on" : "") + (running ? " busy" : "");
 }
 function setNet(v) {
   netOn = !!v;
@@ -10713,8 +10774,8 @@ async function toggleGroupMember(agentId) {
 function groupChipHtml(a, order, on) {
   var nm = a.name || a.id;
   var initial = String(nm || "A").trim().charAt(0).toUpperCase() || "A";
-  return '<button type="button" class="group-chip' + (on ? " on" : "") + '" data-gtoggle="' + esc(a.id) + '" title="' +
-    (on ? "已选中（第 " + order + " 位发言），点击取消" : "点击选中加入群聊") + '">' +
+  var tip = on ? nm + "（已选中，第 " + order + " 位发言，点击取消）" : nm + "（点击选中加入群聊）";
+  return '<button type="button" class="group-chip' + (on ? " on" : "") + '" data-gtoggle="' + esc(a.id) + '" title="' + esc(tip) + '">' +
     '<span class="agent-avatar" style="background:' + agentColor(a.id) + '">' + esc(initial) + "</span>" +
     '<span class="gname-txt">' + esc(nm) + "</span>" +
     (on ? '<span class="gorder-num">#' + order + "</span>" : "") +
@@ -10877,6 +10938,7 @@ function applyModeUi() {
   if (single) closeMentionPopup();
   if (!single) updateGroupBar();
   else updateAgentUi();
+  updateDot();
 }
 function setGroupRunning(running, currentAgent) {
   GROUP_RUNNING = !!running;
